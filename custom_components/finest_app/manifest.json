@@ -1,0 +1,30 @@
+{
+    "domain": "finest_app",
+    "name": "Finest",
+    "version": "1.7.8",
+    "documentation": "https://docs.finest.rs",
+    "issue_tracker": "https://github.com/finest-home/support/issues",
+    "config_flow": true,
+    "dependencies": [
+        "http",
+        "scene",
+        "tts"
+    ],
+    "after_dependencies": [
+        "alarmo",
+        "camera",
+        "config",
+        "mobile_app",
+        "unifiprotect"
+    ],
+    "codeowners": [
+        "@finest-home"
+    ],
+    "requirements": [
+        "cryptography>=42.0.0",
+        "qrcode>=7.4.2",
+        "pillow>=10.0.0",
+        "webauthn>=2.2.0"
+    ],
+    "iot_class": "local_push"
+}

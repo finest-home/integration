@@ -1,0 +1,62 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Who owns this home?",
+        "description": "Choose the owner of this home. Finest does not assume one: until a home has an owner, nobody can be invited, no phone can be connected and nobody can sign in to the Finest app. A home has one owner, who has every owner tool in the app and invites everyone else. Only Home Assistant users who sign in with a username and password are listed. You can add co-owners afterwards, under Who runs this home on the Home tab of the Finest panel: they help run the home but cannot change or remove the owner.",
+        "data": {
+          "owner_usernames": "Owner"
+        },
+        "data_description": {
+          "owner_usernames": "Usually the person who runs the home."
+        }
+      },
+      "no_owner_candidates": {
+        "title": "Who owns this home?",
+        "description": "Finest needs an owner before it can be set up, and no Home Assistant user can be one yet. The owner must be a Home Assistant user who signs in with a username and password. Add one under Settings, People: add a person (or open an existing one), turn on Allow login and give them a username and password. Then select Submit to look again."
+      }
+    },
+    "error": {
+      "owner_required": "Choose the owner.",
+      "one_owner_only": "A home has one owner. Choose one; co-owners are added afterwards on the Home tab of the Finest panel.",
+      "no_owner_candidates": "There is still no Home Assistant user with a username and password. Add one under Settings, People, with Allow login turned on, then select Submit again."
+    },
+    "abort": {
+      "single_instance_allowed": "Finest is already set up. Only one Finest integration is allowed."
+    }
+  },
+  "issues": {
+    "relay_standing": {
+      "title": "Notifications are paused",
+      "description": "Finest is not sending notifications for this home right now, because {reason}. To fix this, open the Finest app and link the home to a Finest account with an active plan, or unlink a home the account no longer uses. While the Finest app is open and connected to the home, it still shows notifications."
+    },
+    "relay_standing_trial_sign_in": {
+      "title": "Notifications are paused",
+      "description": "Finest is not sending notifications for this home right now, because {reason}. To fix this, sign in to the Finest app with the owner's email and link this home; the free month then continues. While the Finest app is open and connected to the home, it still shows notifications."
+    },
+    "relay_standing_device_over_limit": {
+      "title": "Notifications are paused",
+      "description": "Finest is not sending notifications for this home right now, because {reason}. Homes normally have no limit on phones; this one was set for your home by Finest. To fix this, remove a phone the home no longer uses in the Finest app, or contact Finest support. While the Finest app is open and connected to the home, it still shows notifications."
+    },
+    "relay_standing_trial_used": {
+      "title": "Notifications are paused",
+      "description": "Finest is not sending notifications for this home right now, because {reason}. A home gets one free trial, whichever account it is linked to. To fix this, get a Finest plan for the account in the Finest app."
+    },
+    "relay_standing_attestation_failed": {
+      "title": "Notifications are paused for a phone",
+      "description": "Finest is not sending notifications to one of this home's phones right now, because {reason}. To fix this, install Finest on that phone from the App Store or Google Play and open it once. If this message comes back, contact Finest support."
+    },
+    "relay_home_token": {
+      "title": "Finest needs to be connected again",
+      "description": "This home's connection to your Finest account needs to be set up again, so notifications cannot be sent. Restart Home Assistant to connect the home again. If this message comes back, contact Finest support."
+    },
+    "nestfi_certificate": {
+      "title": "The home's security certificate needs attention",
+      "description": "The certificate the Finest app uses to reach this home expires in {days} days, and Finest could not renew it yet. Last error: {error}. Finest keeps retrying on its own. If it has not recovered within a day, contact Finest support. When it expires, the Finest app can no longer connect."
+    },
+    "nestfi_certificate_expired": {
+      "title": "The home's security certificate has expired",
+      "description": "The certificate the Finest app uses to reach this home expired {days} days ago, so the Finest app cannot connect. Last error: {error}. Finest keeps retrying on its own. Contact Finest support."
+    }
+  }
+}

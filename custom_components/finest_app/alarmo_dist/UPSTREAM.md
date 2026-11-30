@@ -1,0 +1,82 @@
+# Vendored Alarmo
+
+`alarmo/` is a pinned copy of the [Alarmo](https://github.com/nielsfaber/alarmo)
+custom integration (Apache-2.0), the alarm engine behind the Finest alarm
+feature. It ships inside the `finest_integration` release tree because the
+appliance has no HACS and the release pipeline installs exactly one component
+tree; `alarm_engine.py` plants this copy into `custom_components/alarmo` on the
+appliance (see `docs/alarm.md`).
+
+| | |
+|---|---|
+| Upstream | https://github.com/nielsfaber/alarmo |
+| Version | 1.10.19 |
+| Commit | 169e134f4b70d87aae36ba54a72a398ecc960afd |
+| Vendored from | `custom_components/alarmo/` (full tree, including `frontend/`) |
+
+## Finest patches
+
+The copy is **not** pristine. On the appliance every household member holds a
+real HA token and can reach HA directly on the LAN, and stock Alarmo's HTTP
+mutation views (`/api/alarmo/config|area|sensors|users|automations|sensor_groups`)
+and websocket read commands require only *authentication*, not admin — a guest
+could reconfigure or read the alarm behind the app's back. `websockets.py`
+therefore carries a patch gating every view and command on `user.is_admin`
+(the sidebar panel is upstream admin-only already). The app never talks to
+these surfaces; it goes through the role-gated `finest_app/alarm_*` commands
+in `ws_alarm.py`.
+
+`alarm_control_panel.py` carries a second patch: with every arm mode disabled,
+upstream computes `max([])` in the trigger callback and raises, so an
+always-on (environmental) sensor could never trip the alarm — exactly the
+home that added only smoke/leak sensors and never enabled an arm mode. The
+guard treats an empty list as "no bound", the same as a configured 0.
+
+`__init__.py` carries a third: upstream's `register_events()` listened for
+`mobile_app_notification_action` and disarmed with the code skipped (or
+force-armed over open sensors) on an `ALARMO_*` action. Home Assistant lets
+any Mobile App registration fire that event through its webhook, which needs
+no token, so every household member could disarm without the PIN. Finest
+sends no such actions; the call and the method are removed (Alarmo's own
+actionable notifications do nothing here).
+
+`alarm_control_panel.py` carries a fourth, in `_validate_code`: the bcrypt check is wrapped in
+the guard at `hass.data["finest_app_alarm_code_guard"]` (Finest's `alarm_code_guard.py`),
+asked before the check (`begin`, which refuses while that caller is locked out or has 5 wrong
+codes and checks in flight) and told the outcome after it (`finish`). Upstream had no limit, so
+the household PIN could be walked through the panel's services.
+
+And a fifth, on the trigger services: the panels no longer advertise
+`AlarmControlPanelEntityFeature.TRIGGER`, so Home Assistant refuses
+`alarm_control_panel.alarm_trigger` (it set the alarm off with no code, from
+any state, for anyone allowed to control the panel; Alarmo's own sensor path
+calls `async_trigger` directly), and `alarmo.skip_delay` during an entry delay
+(which triggers at once) is refused for a signed-in user who is not a Home
+Assistant administrator. The handler is `async` for that check.
+
+Alarmo's license text is vendored next to this file as `LICENSE`, and every
+patched file starts with a "Modified by Finest" notice, as Apache-2.0 section 4
+requires; `tool/vendor_alarmo.py` re-adds the notice on every re-vendor.
+
+Every patched region is marked with a `FINEST PATCH` comment.
+`tests/test_alarmo_vendor.py` fails if the markers disappear, so an unpatched
+re-vendor cannot slip through.
+
+## Re-vendoring procedure
+
+One command — `tool/vendor_alarmo.py <version>` downloads the tag, applies the
+five patches as executable transforms (each anchored and count-verified;
+it fails loudly rather than vendor an unpatched copy), and replaces `alarmo/`.
+Then:
+
+1. Update the version + commit in this file.
+2. Run `pytest tests -q` — `test_alarmo_vendor.py` re-checks the markers and
+   the manifest.
+3. Commit the tree and ship as a normal integration release; `alarm_engine.py`
+   replants on the appliance when its content hash differs and requests the HA
+   restart.
+
+Nothing pulls or patches at build time: the vendored tree is committed repo
+content, and the release pipeline just zips it. This is deliberate — the
+pull+patch happens exactly once per version bump, on a workstation, where its
+failure modes are visible.

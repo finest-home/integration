@@ -1,0 +1,27 @@
+Finest integration for Home Assistant
+Copyright 2024-2026 Led Studio 1991 d.o.o. (Finest)
+
+Required Notice: Copyright 2024-2026 Led Studio 1991 d.o.o. (Finest, https://finest.rs)
+
+The licensor is Led Studio 1991 d.o.o., Belgrade, Serbia, which offers its
+products under the name Finest; "Finest" below means that company.
+
+Licensed under the PolyForm Shield License 1.0.0 (see LICENSE, or
+https://polyformproject.org/licenses/shield/1.0.0). In short: you may read,
+install, change and share this code for any purpose except providing a product
+that competes with Finest or with a product Finest provides using it. The
+licence text decides, not this summary.
+
+The licence covers the code and grants no rights in the "Finest" name or the
+Finest logos.
+
+This product includes software developed by third parties. It stays under its
+own licence, named here, not under the licence above:
+
+- Alarmo (https://github.com/nielsfaber/alarmo), Copyright Niels Faber,
+  licensed under the Apache License, Version 2.0. A pinned copy lives in the
+  integration's alarmo_dist/ folder (finest_integration/alarmo_dist/ in the
+  source, custom_components/finest_app/alarmo_dist/ when installed through
+  HACS) with its license text; the files Finest changed are listed in
+  alarmo_dist/UPSTREAM.md and carry a change notice at the top, as section 4
+  of that license requires.
