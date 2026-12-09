@@ -24,6 +24,7 @@ parameter, and ``tests/test_permissions.py`` pins that signature.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -158,6 +159,59 @@ def allowed_for_entry(entry: dict | None, storage_key: str, key: str) -> bool:
     return default_for(user_type, key)
 
 
+def entry_is_inactive(entry: dict | None, *, now_ts: float | None = None) -> bool:
+    """A member whose access is paused, ended or expired (SEC-60).
+
+    Pausing or expiring a member ends the Finest app's sessions and moves them
+    to Home Assistant's read-only group (SEC-30), but their login stays, and
+    any other token they hold (one they minted while they were in) still
+    reaches Finest's own commands. Those asked only "may a resident do this":
+    a paused resident kept the family calendar, read and write, and "skip the
+    next arming". ``member_access.slot_is_inactive`` is the same test on a
+    normalised slot.
+    """
+    if not isinstance(entry, dict):
+        return False
+    if bool(entry.get("revoked")) or bool(entry.get("account_on_hold")):
+        return True
+    expires_at = entry.get("expires_at")
+    if expires_at is None:
+        return False
+    try:
+        return float(expires_at) <= (time.time() if now_ts is None else now_ts)
+    except (TypeError, ValueError):
+        return False
+
+
+async def async_user_is_inactive(hass, user) -> bool:
+    """Whether this *session's* member row is paused, ended or expired.
+
+    Owners, co-owners and Home Assistant administrators with no row are never
+    inactive; a store that cannot be read counts as inactive (deny).
+    """
+    if user is None:
+        return True
+
+    from . import session_storage as sess  # noqa: PLC0415
+    from .ws_auth import _load_config_store  # noqa: PLC0415
+    from .ws_common import _session_identity_candidates  # noqa: PLC0415
+
+    try:
+        data = await _load_config_store(hass)
+    except Exception:  # noqa: BLE001 - a broken store must deny, not crash
+        return True
+    candidates = _session_identity_candidates(user)
+    if sess._session_is_configured_owner_or_co_owner(data, hass, candidates):
+        return False
+    for candidate in sess._ordered_session_logins(candidates):
+        _storage_key, entry = sess._resolve_user_storage_key_and_entry(
+            data, hass, candidate
+        )
+        if entry is not None:
+            return entry_is_inactive(entry)
+    return False
+
+
 async def async_user_allowed(hass, user, key: str) -> bool:
     """Whether this *session's* user may exercise ``key``.
 
@@ -187,15 +241,19 @@ async def async_user_allowed(hass, user, key: str) -> bool:
         return False
 
     candidates = _session_identity_candidates(user)
-    for candidate in candidates:
-        if sess._username_is_configured_owner_or_co_owner(data, hass, candidate):
-            return True
+    if sess._session_is_configured_owner_or_co_owner(data, hass, candidates):
+        return True
 
-    for candidate in candidates:
+    for candidate in sess._ordered_session_logins(candidates):
         storage_key, entry = sess._resolve_user_storage_key_and_entry(
             data, hass, candidate
         )
         if entry is not None:
+            # The role's answer stays the owner's to see and edit
+            # (allowed_for_entry); a member who is paused, ended or expired
+            # does not exercise it (SEC-60).
+            if entry_is_inactive(entry):
+                return False
             return allowed_for_entry(entry, storage_key, key)
 
     if getattr(user, "is_admin", False):
@@ -225,10 +283,9 @@ async def async_user_runs_household(hass, user) -> bool:
         return False
 
     candidates = _session_identity_candidates(user)
-    for candidate in candidates:
-        if sess._username_is_configured_owner_or_co_owner(data, hass, candidate):
-            return True
-    for candidate in candidates:
+    if sess._session_is_configured_owner_or_co_owner(data, hass, candidates):
+        return True
+    for candidate in sess._ordered_session_logins(candidates):
         _storage_key, entry = sess._resolve_user_storage_key_and_entry(
             data, hass, candidate
         )
@@ -263,7 +320,7 @@ async def async_username_allowed(hass, username: str, key: str) -> bool:
     if sess._username_is_configured_owner_or_co_owner(data, hass, username):
         return True
     storage_key, entry = sess._resolve_user_storage_key_and_entry(data, hass, username)
-    if entry is None:
+    if entry is None or entry_is_inactive(entry):
         return False
     return allowed_for_entry(entry, storage_key, key)
 

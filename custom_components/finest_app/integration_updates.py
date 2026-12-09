@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
+import os
+import re
 import shutil
 import tempfile
 import zipfile
@@ -16,7 +19,11 @@ from typing import Any
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from . import stats_settings as fstats
-from .build_fingerprint import integration_version, manifest_version_at
+from .build_fingerprint import (
+    compute_tree_sha256,
+    integration_version,
+    manifest_version_at,
+)
 
 _LOGGER = logging.getLogger(__name__)
 DOMAIN = "finest_app"
@@ -234,6 +241,100 @@ def _backup_current_for_rollback(hass, build_status: str = "") -> None:
         )
 
 
+# --- What is installed, and how (SEC-65) -------------------------------------
+#
+# The version went into the download URL and a file name as it was sent. The
+# archive was checked against the index's zip checksum and then copied over
+# the running integration with rmtree + copytree: a power cut in between left
+# half a tree, two installs at once interleaved, and nothing compared what
+# was unpacked with what the index says the release contains.
+
+_RELEASE_VERSION_RE = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")
+_INSTALL_LOCK_KEY = "integration_install_lock"
+_BUSY = {
+    "error": "update_in_progress",
+    "message": "Another Finest update is being installed. Wait for it to finish.",
+}
+
+
+def release_version_key(version: Any) -> tuple[int, int, int] | None:
+    """``(major, minor, patch)`` of an ``X.Y.Z`` release, else None.
+
+    The exact string, nothing trimmed: the caller uses the same string in a
+    URL, so "1.7.8" followed by a line break is not a version.
+    """
+    text = version if isinstance(version, str) else ""
+    if _RELEASE_VERSION_RE.fullmatch(text) is None:
+        return None
+    major, minor, patch = (int(part) for part in text.split("."))
+    return major, minor, patch
+
+
+def release_is_older(version: Any, than: Any) -> bool:
+    """Whether ``version`` is a release before ``than``. Unknown counts as
+    older: what cannot be compared is not assumed to be an upgrade."""
+    wanted, current = release_version_key(version), release_version_key(than)
+    if wanted is None or current is None:
+        return True
+    return wanted < current
+
+
+def _install_lock(hass) -> asyncio.Lock:
+    root = hass.data.setdefault(DOMAIN, {})
+    lock = root.get(_INSTALL_LOCK_KEY)
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        root[_INSTALL_LOCK_KEY] = lock
+    return lock
+
+
+def _extracted_tree_problem(extracted_root: Path, version: str, expected_tree_sha256: str) -> str:
+    """Why an unpacked release is not the one asked for, or ``""``."""
+    source = extracted_root / INTEGRATION_COMPONENT_DIR
+    if not source.is_dir():
+        return "The download is incomplete and was not installed."
+    try:
+        manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "The download is incomplete and was not installed."
+    if not isinstance(manifest, dict) or str(manifest.get("domain") or "") != DOMAIN:
+        return "The download is not Finest and was not installed."
+    if str(manifest.get("version") or "").strip() != version:
+        return (
+            f"The download is not Finest {version} and was not installed."
+        )
+    expected = str(expected_tree_sha256 or "").strip().lower()
+    if expected and compute_tree_sha256(source).lower() != expected:
+        return "The download does not match the published release and was not installed."
+    return ""
+
+
+def _swap_tree_in(live: Path, source: Path) -> None:
+    """Put ``source`` where ``live`` is, by renames.
+
+    The new tree is copied beside the live one first, so the long step
+    happens off to the side; the change itself is two renames. If the second
+    fails the old tree is put back.
+    """
+    staged = live.with_name(f".{live.name}.new")
+    retired = live.with_name(f".{live.name}.old")
+    for leftover in (staged, retired):
+        if leftover.exists():
+            shutil.rmtree(leftover)
+    shutil.copytree(source, staged)
+    had_live = live.exists()
+    if had_live:
+        os.replace(live, retired)
+    try:
+        os.replace(staged, live)
+    except OSError:
+        if had_live and not live.exists():
+            os.replace(retired, live)
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    shutil.rmtree(retired, ignore_errors=True)
+
+
 def _verify_zip_sha256(path: Path, expected: str) -> bool:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -267,10 +368,7 @@ def _install_extracted_tree(hass, extracted_root: Path) -> None:
         raise ValueError(
             "The download is incomplete and was not installed."
         )
-    live = _live_dir(hass)
-    if live.exists():
-        shutil.rmtree(live)
-    shutil.copytree(source, live)
+    _swap_tree_in(_live_dir(hass), source)
 
 
 async def async_download_release(
@@ -283,6 +381,9 @@ async def async_download_release(
     # index; without one there is nothing to verify the download against, and a
     # release row that happens to omit `zip_sha256` should fail loudly rather than
     # quietly install unverified code.
+    if release_version_key(version) is None:
+        # It goes into the URL and a file name below.
+        return {"error": "invalid_version", "message": "That is not a Finest version."}
     expected = str(expected_sha256 or "").strip().lower()
     if not expected:
         return {
@@ -353,6 +454,17 @@ async def async_download_release(
 
 
 async def async_install_release(hass, version: str) -> dict[str, Any]:
+    version = str(version or "").strip()
+    if release_version_key(version) is None:
+        return {"error": "invalid_version", "message": "That is not a Finest version."}
+    lock = _install_lock(hass)
+    if lock.locked():
+        return dict(_BUSY)
+    async with lock:
+        return await _async_install_release_locked(hass, version)
+
+
+async def _async_install_release_locked(hass, version: str) -> dict[str, Any]:
     listed = await async_list_releases(hass)
     if listed.get("error"):
         return listed
@@ -375,6 +487,17 @@ async def async_install_release(hass, version: str) -> dict[str, Any]:
         return downloaded
     extract_dir = Path(str(downloaded.get("extract_dir") or ""))
     try:
+        # Before anything on disk changes: is what was unpacked the release
+        # that was asked for, and the tree the index says it has?
+        problem = await hass.async_add_executor_job(
+            _extracted_tree_problem,
+            extract_dir,
+            version,
+            str(row.get("tree_sha256") or ""),
+        )
+        if problem:
+            _LOGGER.error("Finest: version %s was not installed. %s", version, problem)
+            return {"error": "release_mismatch", "message": problem}
 
         def _install() -> None:
             _backup_current_for_rollback(hass, build_status=previous_build_status)
@@ -402,13 +525,13 @@ async def async_restore_rollback(hass) -> dict[str, Any]:
     restored_version = str(status.get("version") or "").strip()
 
     def _restore() -> None:
-        live = _live_dir(hass)
-        rollback = _rollback_dir(hass)
-        if live.exists():
-            shutil.rmtree(live)
-        shutil.copytree(rollback, live)
+        _swap_tree_in(_live_dir(hass), _rollback_dir(hass))
 
-    await hass.async_add_executor_job(_restore)
+    lock = _install_lock(hass)
+    if lock.locked():
+        return dict(_BUSY)
+    async with lock:
+        await hass.async_add_executor_job(_restore)
     return {
         "restored_version": restored_version,
         "restart_required": True,

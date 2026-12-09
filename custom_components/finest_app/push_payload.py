@@ -73,15 +73,66 @@ def is_location_request(message: Any) -> bool:
     return LOCATION_REQUEST_MESSAGE in letters
 
 
+#: Finest's own notifications replace each other by tag: the alarm's
+#: (``finest_alarm_<slug>``), the doorbell's, the PIN lockout's. A member's
+#: notification with one of those tags replaced the real one on the phone.
+RESERVED_TAG_PREFIX = "finest"
+MEMBER_TAG_PREFIX = "member_"
+MAX_MEMBER_TAG_CHARS = 128
+MAX_MEMBER_IMAGE_CHARS = 1024
+
+
+def home_image_path(image: Any) -> str | None:
+    """A picture as a path on this home, or None (SEC-68).
+
+    The phone fetches it from the home with the member's own token, so it is
+    never an address of its own. The same rule as a person's picture
+    (SEC-27), which this check was weaker than: no backslash ("/\\host/x" is
+    //host/x to some clients), no whitespace or control character (a tab or
+    newline is dropped from a URL, turning "/\t/host" into "//host").
+    """
+    if not isinstance(image, str) or len(image) > MAX_MEMBER_IMAGE_CHARS:
+        return None
+    if not image.startswith("/") or image.startswith("//") or "\\" in image:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in image):
+        return None
+    return image
+
+
+def _member_tag(value: Any) -> str | None:
+    """A member's tag or group, kept out of Finest's own (SEC-68)."""
+    if not isinstance(value, str):
+        return None
+    tag = value.strip()[:MAX_MEMBER_TAG_CHARS]
+    if not tag or any(ord(ch) < 32 or ord(ch) == 127 for ch in tag):
+        return None
+    if tag.casefold().startswith(RESERVED_TAG_PREFIX):
+        # Still one tag, so the member's own notifications replace each other.
+        return (MEMBER_TAG_PREFIX + tag)[:MAX_MEMBER_TAG_CHARS]
+    return tag
+
+
 def member_data(data: dict[str, Any] | None) -> dict[str, Any]:
     """A member's notify ``data`` cut down to MEMBER_DATA_KEYS. A picture stays
-    only as a path on this home ("/api/..."), never an address of its own."""
+    only as a path on this home ("/api/..."), never an address of its own; a
+    tag or group never one of Finest's."""
     if not isinstance(data, dict):
         return {}
     out = {k: v for k, v in data.items() if k in MEMBER_DATA_KEYS}
-    image = out.get("image")
-    if not (isinstance(image, str) and image.startswith("/") and not image.startswith("//")):
-        out.pop("image", None)
+    if "image" in out:
+        image = home_image_path(out["image"])
+        if image is None:
+            out.pop("image")
+        else:
+            out["image"] = image
+    for key in ("tag", "group"):
+        if key in out:
+            tag = _member_tag(out[key])
+            if tag is None:
+                out.pop(key)
+            else:
+                out[key] = tag
     return out
 
 

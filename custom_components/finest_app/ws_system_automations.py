@@ -698,6 +698,8 @@ async def ws_arm_doorbell(hass, connection, msg):
         bool(msg["armed"]),
         msg.get("seconds"),
         until_used=until_used,
+        # Who says so: the arm stands only while they may open this door (SEC-61).
+        armed_by_user_id=str(getattr(ws_user, "id", "") or ""),
     )
     connection.send_result(
         msg["id"],

@@ -31,6 +31,10 @@ LAYOUT_STORAGE_VERSION = 2
 
 # Empty groups with layout stay joinable for this long, then prune.
 EMPTY_SYNC_GROUP_RETENTION_SEC = 30 * 24 * 3600
+#: Empty groups one account keeps. Saving a layout under a new device id and
+#: deleting the slot left a group for 30 days each time, outside every size
+#: check (SEC-63). The newest are kept.
+MAX_VACANT_SYNC_GROUPS = 8
 SYNC_GROUP_EMPTIED_AT_KEY = "emptiedAt"
 VACANT_SYNC_GROUP_DEVICE_PREFIX = "__vacant__"
 
@@ -327,6 +331,18 @@ def remove_orphan_sync_groups(
         if now_ts - float(emptied) >= EMPTY_SYNC_GROUP_RETENTION_SEC:
             sg.pop(gid, None)
             changed = True
+    vacant = sorted(
+        (
+            (float(blob.get(SYNC_GROUP_EMPTIED_AT_KEY) or 0), gid)
+            for gid, blob in sg.items()
+            if isinstance(blob, dict)
+            and sync_group_ref_count(pd, gid) == 0
+        ),
+        reverse=True,
+    )
+    for _emptied, gid in vacant[MAX_VACANT_SYNC_GROUPS:]:
+        sg.pop(gid, None)
+        changed = True
     if changed:
         root.clear()
         root.update(norm)

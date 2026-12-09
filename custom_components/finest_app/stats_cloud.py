@@ -310,6 +310,32 @@ async def _authorize_qr_manager(hass, connection, msg, username: str):
     )
 
 
+async def _caller_runs_the_home(hass, connection) -> bool:
+    """A Home Assistant administrator, or the owner (not a co-owner).
+
+    For the two settings that decide what code this home runs and which
+    account it belongs to (SEC-66). A co-owner manages people and devices;
+    replacing the home's connection code moved the home to another account
+    (push stops, the install type can change) and installing an older release
+    brought back what later releases fixed.
+    """
+    user = getattr(connection, "user", None)
+    if user is None:
+        return False
+    if getattr(user, "is_admin", False) or getattr(user, "is_owner", False):
+        return True
+    init = _finest_init_module()
+    try:
+        data = await init._load_config_store(hass)
+        return bool(await init._session_is_main_owner(hass, data, user))
+    except Exception:  # noqa: BLE001 - cannot tell: not allowed
+        _LOGGER.exception("Finest: could not check who is changing the home's settings")
+        return False
+
+
+_OWNER_ONLY = "Only the owner or a Home Assistant administrator can do this."
+
+
 async def _save_stats_to_global(hass: HomeAssistant, data: dict) -> None:
     await fstats.set_on_global(hass, data)
     try:
@@ -428,6 +454,14 @@ async def ws_save_stats_settings(hass, connection, msg):
         new_token = (
             merged[fstats.CONF_STATS_HOME_TOKEN] != current[fstats.CONF_STATS_HOME_TOKEN]
         )
+        if (
+            new_token
+            and current[fstats.CONF_STATS_HOME_TOKEN]
+            and not await _caller_runs_the_home(hass, connection)
+        ):
+            # Connecting a home that has no code yet stays any manager's.
+            connection.send_error(msg["id"], "forbidden", _OWNER_ONLY)
+            return
 
         normalized = fstats.normalize_stats_options(merged)
         await _save_stats_to_global(
@@ -618,8 +652,18 @@ async def ws_install_integration_release(hass, connection, msg):
         if _refuse_updates_on_own_home(hass, connection, msg):
             return
         version = str(msg.get("version") or "").strip()
-        if not version:
+        if fupdates.release_version_key(version) is None:
             connection.send_error(msg["id"], "invalid_version", "Choose a version.")
+            return
+        installed = await hass.async_add_executor_job(
+            fupdates._live_manifest_version, hass
+        )
+        if (
+            version != installed
+            and fupdates.release_is_older(version, installed)
+            and not await _caller_runs_the_home(hass, connection)
+        ):
+            connection.send_error(msg["id"], "forbidden", _OWNER_ONLY)
             return
         result = await fupdates.async_install_release(hass, version)
         if result.get("error"):
@@ -656,6 +700,10 @@ async def ws_restore_integration_rollback(hass, connection, msg):
             connection.send_error(msg["id"], code, err or code)
             return
         if _refuse_updates_on_own_home(hass, connection, msg):
+            return
+        if not await _caller_runs_the_home(hass, connection):
+            # The earlier version is, by definition, an older release (SEC-66).
+            connection.send_error(msg["id"], "forbidden", _OWNER_ONLY)
             return
         result = await fupdates.async_restore_rollback(hass)
         if result.get("error"):

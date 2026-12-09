@@ -75,6 +75,7 @@ from .ws_auth import (
     _preferred_storage_key_for_username_identifier,
     _resolve_qr_urls,
     _resolved_person_entity_id_for_storage_row,
+    _session_logins_for_owner_matching,
     _username_matches_configured_owner_lists,
 )
 
@@ -99,7 +100,11 @@ def _username_is_configured_owner_or_co_owner(data: dict, hass, username: str) -
         return False
     candidates = {_norm_username(v) for v in _username_variants(un) if _norm_username(v)}
     preferred = _preferred_storage_key_for_username_identifier(data, hass, un)
-    if preferred:
+    # Two different emails are two people (SEC-17). The row lookup can reach
+    # another email's row through a shared person slug (alice@b.com ->
+    # person.alice -> the row of alice@a.com); that row's key proves nothing
+    # about this login (SEC-56).
+    if preferred and not ("@" in un and "@" in preferred and _norm_username(preferred) != un):
         candidates.update(
             _norm_username(v) for v in _username_variants(preferred) if _norm_username(v)
         )
@@ -107,6 +112,34 @@ def _username_is_configured_owner_or_co_owner(data: dict, hass, username: str) -
         candidates,
         _owner_usernames_from_data(data, hass=hass),
         _co_owner_usernames_from_data(data, hass=hass),
+    )
+
+
+def _ordered_session_logins(candidates) -> list[str]:
+    """A session's login names in one fixed order: the logins it signed in
+    with first, then the names derived from them (alice from alice@b.com).
+
+    Candidate sets were walked in set order, so which row an email login
+    landed on when its local part was someone else's row key changed from one
+    Home Assistant start to the next.
+    """
+    names = {_norm_username(c) for c in (candidates or ()) if _norm_username(c)}
+    exact = _session_logins_for_owner_matching(names)
+    return [*sorted(exact), *sorted(names - exact)]
+
+
+def _session_is_configured_owner_or_co_owner(data: dict, hass, candidates) -> bool:
+    """Whether a *session* is an owner or co-owner, from all its login names.
+
+    Asked one candidate at a time, the name derived from an email (alice from
+    alice@b.com) stood alone, counted as a bare login, and matched an owner
+    configured as alice@a.com through the bare-name rule (SEC-56). Only the
+    logins the session really holds are asked.
+    """
+    names = {_norm_username(c) for c in (candidates or ()) if _norm_username(c)}
+    return any(
+        _username_is_configured_owner_or_co_owner(data, hass, login)
+        for login in sorted(_session_logins_for_owner_matching(names))
     )
 
 

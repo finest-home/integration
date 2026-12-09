@@ -23,6 +23,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from . import home_identity as fhomeid
 from . import push_e2e
 from . import push_payload as fpayload
+from . import push_session as fpushsession
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,12 +37,10 @@ STANDING_BACKOFF_S = 15 * 60
 STANDING_REASONS = frozenset(
     {
         "home_unlinked",
-        "trial_sign_in",
         "no_entitlement",
         "home_over_limit",
         "device_over_limit",
         "device_inactive",
-        "trial_used",
         "attestation_failed",
     }
 )
@@ -56,21 +55,17 @@ _ENTITLEMENT_EVENT_COALESCE_S = 60
 #: Plain-language text for the repair issue's {reason} placeholder.
 _STANDING_REASON_TEXT = {
     "home_unlinked": "this home is not linked to a Finest account",
-    "trial_sign_in": "the home's free month is paused until the owner signs in to the Finest app and links the home",
     "no_entitlement": "the Finest account has no active plan",
     "home_over_limit": "the Finest account has more homes than its plan allows",
     # The package has no phone limit; this is a per-home limit an operator set.
     "device_over_limit": "this home has more phones than Finest allows for it",
     "device_inactive": "a phone is no longer active on the Finest account",
-    "trial_used": "this home already used its free trial on another Finest account",
     "attestation_failed": "a phone could not prove it runs the genuine Finest app",
 }
 #: Reasons whose fix is not "link the home to an account with an active plan"
 #: get their own repair text.
 _STANDING_TRANSLATION_KEYS = {
-    "trial_sign_in": "relay_standing_trial_sign_in",
     "device_over_limit": "relay_standing_device_over_limit",
-    "trial_used": "relay_standing_trial_used",
     "attestation_failed": "relay_standing_attestation_failed",
 }
 #: Reasons that mean the relay has never heard of this install.
@@ -270,6 +265,10 @@ async def async_send(
     public_key = str(row.get("push_public_key") or "").strip()
     if not install_id or not public_key:
         return RelayResult(False, "no_public_key")
+    if fpushsession.session_gone(hass, row):
+        # The sign-in that registered this phone has ended: nothing goes to a
+        # phone that is logged out, whatever the row's own flag says.
+        return RelayResult(False, "signed_out")
     identity = hass.data.get(DOMAIN, {}).get("home_identity")
     token = str(hass.data.get(DOMAIN, {}).get("home_token") or "")
     if not fhomeid.is_registered(identity) or not token:

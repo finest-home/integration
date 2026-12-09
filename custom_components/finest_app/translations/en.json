@@ -30,17 +30,9 @@
       "title": "Notifications are paused",
       "description": "Finest is not sending notifications for this home right now, because {reason}. To fix this, open the Finest app and link the home to a Finest account with an active plan, or unlink a home the account no longer uses. While the Finest app is open and connected to the home, it still shows notifications."
     },
-    "relay_standing_trial_sign_in": {
-      "title": "Notifications are paused",
-      "description": "Finest is not sending notifications for this home right now, because {reason}. To fix this, sign in to the Finest app with the owner's email and link this home; the free month then continues. While the Finest app is open and connected to the home, it still shows notifications."
-    },
     "relay_standing_device_over_limit": {
       "title": "Notifications are paused",
       "description": "Finest is not sending notifications for this home right now, because {reason}. Homes normally have no limit on phones; this one was set for your home by Finest. To fix this, remove a phone the home no longer uses in the Finest app, or contact Finest support. While the Finest app is open and connected to the home, it still shows notifications."
-    },
-    "relay_standing_trial_used": {
-      "title": "Notifications are paused",
-      "description": "Finest is not sending notifications for this home right now, because {reason}. A home gets one free trial, whichever account it is linked to. To fix this, get a Finest plan for the account in the Finest app."
     },
     "relay_standing_attestation_failed": {
       "title": "Notifications are paused for a phone",

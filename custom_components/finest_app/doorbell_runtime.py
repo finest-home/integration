@@ -706,6 +706,7 @@ async def async_handle_ring(
     policy = db.DoorbellPolicy(instance.settings, state)
     now = dt_util.now()
 
+    await _drop_arm_its_setter_may_no_longer_keep(hass, instance, policy, now)
     observed_state, event_type = _observed_ring(hass, instance, now, force=force)
     decision = policy.decide(
         now=now, new_state=observed_state, event_type=event_type
@@ -947,6 +948,49 @@ async def _async_record_if_door_opens(
 # --- Arming ------------------------------------------------------------------
 
 
+async def _drop_arm_its_setter_may_no_longer_keep(hass, instance, policy, now) -> bool:
+    """Clear an arm whose setter may no longer open this door (SEC-61).
+
+    "Let the next visitor in" was a bare flag: nobody's, with no deadline when
+    armed "until used". A guest with the door on their list armed it, their
+    access ended, and weeks later the door still opened by itself for whoever
+    rang next. The arm now names who set it, and it stands only while that
+    person could arm it again now: the same gate as arming
+    (``_doorbell_unlock_allowed``: the door on their list, not paused, ended
+    or expired, not read-only in Home Assistant, the login still there). The
+    ring is then asked like any other. An arm nobody set is left alone.
+    """
+    armer = str(getattr(policy.state, "pre_armed_by_user_id", "") or "").strip()
+    if not armer or not policy.is_pre_armed(now):
+        return False
+    allowed = False
+    try:
+        from .ws_system_automations import _doorbell_unlock_allowed  # noqa: PLC0415
+
+        user = await hass.auth.async_get_user(armer)
+        allowed = (
+            user is not None
+            and bool(getattr(user, "is_active", True))
+            and await _doorbell_unlock_allowed(hass, user, instance)
+        )
+    except Exception:  # noqa: BLE001 - cannot tell: the door stays shut and someone is asked
+        _LOGGER.exception(
+            "Finest: could not check who armed the %s doorbell, so this ring is asked",
+            instance.slug,
+        )
+    if allowed:
+        return False
+    policy.disarm()
+    await _persist(hass)
+    _announce_arm_changed(hass, instance.slug)
+    _LOGGER.warning(
+        "Finest: \"let the next visitor in\" on the %s doorbell was cleared: the "
+        "person who set it may no longer open that door",
+        instance.slug,
+    )
+    return True
+
+
 async def async_arm(
     hass,
     instance,
@@ -954,6 +998,7 @@ async def async_arm(
     seconds: int | None = None,
     *,
     until_used: bool = False,
+    armed_by_user_id: str = "",
 ):
     """Arm or clear "let the next visitor in". Returns when it lapses.
 
@@ -962,7 +1007,14 @@ async def async_arm(
     """
     policy = db.DoorbellPolicy(instance.settings, state_for(hass, instance.slug))
     until = (
-        policy.arm(dt_util.now(), seconds, until_used=until_used) if armed else None
+        policy.arm(
+            dt_util.now(),
+            seconds,
+            until_used=until_used,
+            armed_by_user_id=armed_by_user_id,
+        )
+        if armed
+        else None
     )
     if not armed:
         policy.disarm()

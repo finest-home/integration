@@ -62,7 +62,9 @@ def user_dir_name(username: str) -> str:
     """
     un = norm_username(username)
     safe = _legacy_user_dir(un)
-    if safe == un:
+    # "." and ".." are in the alphabet but are not folders of their own:
+    # ``finest/users/../profile`` is ``finest/profile`` (SEC-73).
+    if safe == un and un not in (".", ".."):
         return safe
     digest = hashlib.sha256(un.encode("utf-8")).hexdigest()[:16]
     return f"{safe}~{digest}"

@@ -15,6 +15,7 @@ import { SubscribeMixin } from '../../subscribe-mixin';
 import '../../dialogs/error-dialog';
 import '../../dialogs/manage-sensor-groups-dialog';
 import '../../components/alarmo-select';
+import '../../components/alarmo-chip-set';
 import '../../components/alarmo-collapsible-section';
 import '../../components/alarmo-duration-picker';
 
@@ -201,7 +202,7 @@ export class SensorEditorCard extends SubscribeMixin(LitElement) {
           </div>
         </alarmo-settings-row>
 
-        <alarmo-settings-row .narrow=${this.narrow}>
+        <alarmo-settings-row .narrow=${this.narrow} .large=${true}>
           <span slot="heading">
             ${localize('panels.sensors.cards.editor.fields.group.heading', this.hass.language)}
           </span>
@@ -209,22 +210,19 @@ export class SensorEditorCard extends SubscribeMixin(LitElement) {
             ${localize('panels.sensors.cards.editor.fields.group.description', this.hass.language)}
           </span>
 
-          <div style="padding: 8px 0px; max-width: 250px">
-            ${Object.keys(this.sensorGroups).length
-        ? html`
-                  <alarmo-select
-                    .hass=${this.hass}
-                    .clearable=${true}
-                    .items=${this.getSensorGroups()}
-                    value=${this.data.group}
-                    label="${localize('panels.sensors.cards.editor.fields.group.heading', this.hass.language)}"
-                    @value-changed=${(ev: CustomEvent) => {
-            this.data = { ...this.data!, group: ev.detail.value };
-          }}
-                  ></alarmo-select>
-                `
-        : ''}
-            <ha-button appearance="filled" @click=${this.manageGroupsClick} style="margin-top: 4px">
+          <alarmo-selector
+            .hass=${this.hass}
+            .items=${this.getSensorGroups()}
+            label=${localize('panels.sensors.cards.editor.fields.group.heading', this.hass.language)}
+            .value=${this.data.groups || []}
+            @value-changed=${(ev: CustomEvent) => {
+        ev.stopPropagation();
+        const value = ev.detail.value as string[];
+        this.data = { ...this.data!, groups: value };
+      }}
+          ></alarmo-selector>
+          <div style="margin-top: 8px">
+            <ha-button appearance="filled" @click=${this.manageGroupsClick}>
               ${localize('panels.sensors.cards.editor.actions.setup_groups', this.hass.language)}
               <ha-icon slot="end" icon="mdi:open-in-new"></ha-icon>
             </ha-button>
@@ -350,7 +348,7 @@ export class SensorEditorCard extends SubscribeMixin(LitElement) {
 
                   <alarmo-duration-picker
                     .hass=${this.hass}
-                    max="60"
+                    max="300"
                     step="5"
                     placeholder="-"
                     ?disabled=${!isDefined(this.data.delay_on)}

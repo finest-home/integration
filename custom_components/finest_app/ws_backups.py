@@ -25,6 +25,7 @@ standalone), `_require_ha_admin`/`_norm_username`/`_session_identity_candidates`
 from __future__ import annotations
 
 import logging
+import time
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
@@ -36,6 +37,12 @@ from .ws_auth import _authorize_session_user_or_error, _load_config_store
 from .ws_common import _require_ha_admin
 
 _LOGGER = logging.getLogger(__name__)
+
+DOMAIN = "finest_app"
+
+BACKUP_LIST_CACHE_SEC = 60
+BACKUP_LIST_CACHE_MAX = 64
+_BACKUP_LIST_CACHE_KEY = "dashboard_backup_list_cache"
 
 
 @websocket_api.websocket_command(
@@ -62,7 +69,23 @@ async def ws_list_dashboard_backups(hass, connection, msg):
         )
         return
 
+    if len(device_id) > 128:
+        connection.send_error(msg["id"], "invalid_device", "The device id is too long.")
+        return
+    # Each listing loads every stored snapshot of the whole home. Asked again
+    # within the minute, a member gets the list they were just given (SEC-63).
+    cache = hass.data.setdefault(DOMAIN, {}).setdefault(_BACKUP_LIST_CACHE_KEY, {})
+    cache_key = (str(getattr(connection.user, "id", "") or ""), username, device_id)
+    now = time.monotonic()
+    held = cache.get(cache_key)
+    if isinstance(held, tuple) and now - held[0] < BACKUP_LIST_CACHE_SEC:
+        connection.send_result(msg["id"], {"backups": held[1]})
+        return
     backups = await fbackup.async_list_dashboard_backups(hass, username, device_id)
+    for stale in [k for k, v in cache.items() if now - v[0] >= BACKUP_LIST_CACHE_SEC]:
+        cache.pop(stale, None)
+    if len(cache) < BACKUP_LIST_CACHE_MAX:
+        cache[cache_key] = (now, backups)
     connection.send_result(msg["id"], {"backups": backups})
 
 

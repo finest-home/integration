@@ -270,6 +270,11 @@ class FinestFamilyCalendarEntity(CalendarEntity):
     ) -> list[CalendarEvent]:
         frm, _ = _to_wall_clock(start_date)
         to, _ = _to_wall_clock(end_date)
+        # The app's own list is held to this window; Home Assistant's
+        # calendar.get_events and its REST view were not (SEC-63), and every
+        # repeating event is expanded across whatever is asked for.
+        if to - frm > fcal.MAX_LIST_WINDOW:
+            to = frm + fcal.MAX_LIST_WINDOW
         out: list[CalendarEvent] = []
         for event in await fcal.async_list_events(hass):
             for occ_start, occ_end in fcal.iter_occurrences(event, frm, to):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from . import config_storage as fcfg
 
 DEFAULT_STATS_REPORT_INTERVAL_MIN = 15
@@ -34,10 +36,52 @@ def default_stats_options() -> dict:
     }
 
 
+#: The whole of an address the home token may be sent to (SEC-64): https, a
+#: plain host name, an optional port, an optional plain path. Nothing else.
+#:
+#: The check used to read the host with ``urlsplit`` and compare it. Parsers
+#: disagree about where a host ends: ``urlsplit("https://evil.example\\.finest.rs")``
+#: says the host is ``evil.example\\.finest.rs``, which ends in ``.finest.rs``,
+#: while ``requests`` (urllib3) ends the host at the backslash and connects to
+#: ``evil.example`` with the token in the header. So the address is matched
+#: whole against what an address may look like, instead of being taken apart
+#: and one part trusted: no backslash, space, control character, ``%``, ``@``,
+#: ``?`` or ``#`` can appear anywhere in it.
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_BACKEND_URL_RE = re.compile(
+    rf"https://(?P<host>{_LABEL}(?:\.{_LABEL})*)(?::(?P<port>[0-9]{{1,5}}))?(?P<path>(?:/[A-Za-z0-9._~-]+)*)/?"
+)
+MAX_BACKEND_URL_CHARS = 255
+
+
+def backend_url_host(url: str | None) -> str | None:
+    """The host of a well-formed backend address, lower case; None when the
+    address is not one this home would send its token to."""
+    cleaned = str(url or "").strip()
+    if not cleaned or len(cleaned) > MAX_BACKEND_URL_CHARS:
+        return None
+    scheme, sep, rest = cleaned.partition("://")
+    authority, slash, path = rest.partition("/")
+    # Scheme and host are case-insensitive; the path is not.
+    match = _BACKEND_URL_RE.fullmatch(f"{scheme.lower()}{sep}{authority.lower()}{slash}{path}")
+    if match is None:
+        return None
+    port = match.group("port")
+    if port is not None and not 0 < int(port) < 65536:
+        return None
+    if ".." in match.group("path"):
+        return None
+    return match.group("host")
+
+
 def effective_stats_backend_url(url: str | None) -> str:
-    """Use the default production URL when the integrator leaves the field blank."""
+    """The address the cloud clients use: the default when the field is blank,
+    and also when what is stored is not a well-formed address (SEC-64), so a
+    value saved before the check was tightened is never sent the token."""
     cleaned = str(url or "").strip().rstrip("/")
-    return cleaned or DEFAULT_STATS_BACKEND_URL
+    if not cleaned or backend_url_host(cleaned) is None:
+        return DEFAULT_STATS_BACKEND_URL
+    return cleaned
 
 
 # The only hosts the home token may be sent to unless a Home Assistant admin
@@ -56,22 +100,14 @@ def backend_url_allowed(url: str | None, *, any_https_host: bool = False) -> boo
     staging service. Plain ``http://`` is never allowed: the token would cross
     the network in clear.
     """
-    from urllib.parse import urlsplit
-
     cleaned = str(url or "").strip()
     if not cleaned:
         return True
-    try:
-        parts = urlsplit(cleaned)
-    except ValueError:
-        return False
-    if parts.scheme != "https" or not parts.hostname:
-        return False
-    if parts.username or parts.password or parts.query or parts.fragment:
+    host = backend_url_host(cleaned)
+    if host is None:
         return False
     if any_https_host:
         return True
-    host = parts.hostname.lower()
     return host == STATS_BACKEND_HOST or host.endswith("." + STATS_BACKEND_HOST)
 
 

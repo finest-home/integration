@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -291,7 +291,8 @@ def _collect_users(hass, data: dict) -> list[dict[str, Any]]:
 
 
 # Settle clock lives in hass.data so we never depend on hass.start (a method) or
-# missing hass.booted_at — those previously made "unknown uptime" look ready.
+# hass.booted_at (Home Assistant has no such attribute) — those previously made
+# "unknown uptime" look ready.
 
 
 def reset_availability_settle_anchor(hass) -> None:
@@ -343,14 +344,40 @@ def _settle_elapsed_s(hass) -> int | None:
         return None
 
 
+def _process_uptime_s(
+    stat_path: str = "/proc/self/stat", uptime_path: str = "/proc/uptime"
+) -> int | None:
+    """Seconds since this process, Home Assistant, started; None off Linux.
+
+    Field 22 of ``/proc/self/stat`` is the start time in clock ticks after
+    boot, ``/proc/uptime`` the seconds since boot. A Home Assistant restart is
+    a new process, so this is Home Assistant's uptime, not Finest's. Reading
+    /proc in the event loop is allowed by Home Assistant's blocking-I/O check.
+    """
+    try:
+        with open(stat_path, encoding="ascii", errors="replace") as fh:
+            stat = fh.read()
+        with open(uptime_path, encoding="ascii") as fh:
+            since_boot_s = float(fh.read().split()[0])
+        # The process name (field 2) is in parentheses and may contain spaces.
+        start_ticks = int(stat.rsplit(")", 1)[1].split()[19])
+        return max(0, int(since_boot_s - start_ticks / os.sysconf("SC_CLK_TCK")))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def _ha_uptime_s(hass) -> int | None:
-    boot_time = getattr(hass, "booted_at", None)
-    if isinstance(boot_time, datetime):
-        try:
-            return int((datetime.now(boot_time.tzinfo) - boot_time).total_seconds())
-        except Exception:
-            pass
-    # Do not use hass.start — it is HomeAssistant.start() (a method), not a time.
+    """Home Assistant's uptime for the heartbeat.
+
+    Home Assistant keeps no start time of its own (``hass.booted_at`` never
+    existed, so up to 1.7.11 this always reported the settle clock: time since
+    Home Assistant finished starting, or since Finest loaded if it loaded
+    later). The process start time is the real figure; the settle clock is
+    the fallback off Linux. Never ``hass.start``: that is a method.
+    """
+    uptime = _process_uptime_s()
+    if uptime is not None:
+        return uptime
     return _settle_elapsed_s(hass)
 
 

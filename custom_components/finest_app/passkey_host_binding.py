@@ -87,7 +87,8 @@ async def async_accepted_hosts(hass) -> set[str]:
     """Every address of this home the app may legitimately reach.
 
     The nestfi names (installations), Home Assistant's internal and external
-    URLs, the Home Assistant Cloud remote address, this machine's network
+    URLs, the Home Assistant Cloud remote addresses (its own and every custom
+    domain the remote certificate serves), this machine's network
     addresses and its ``.local`` names. Loopback is never one: nothing on the
     phone itself is this home. An own home reached under a name Home Assistant
     does not know (a reverse proxy not set as the external URL) is refused
@@ -109,9 +110,13 @@ async def async_accepted_hosts(hass) -> set[str]:
         hosts.add(host_of_url(getattr(config, attr, None)))
 
     try:
-        from homeassistant.components.cloud import async_remote_ui_url  # noqa: PLC0415
+        # Custom domains first, then the instance's own; Home Assistant lists
+        # only the ones its remote certificate serves. async_remote_ui_url
+        # alone gives just the instance's, so a home reached under its custom
+        # domain was refused with host_not_recognized.
+        from homeassistant.components.cloud import async_remote_ui_urls  # noqa: PLC0415
 
-        hosts.add(host_of_url(async_remote_ui_url(hass)))
+        hosts.update(host_of_url(url) for url in async_remote_ui_urls(hass))
     except Exception:  # noqa: BLE001 - no cloud, or remote UI off
         pass
 

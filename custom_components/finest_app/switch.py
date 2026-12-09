@@ -186,7 +186,9 @@ class DoorbellPreArmSwitch(SwitchEntity):
                 self.hass, user, self._instance
             ):
                 raise Unauthorized(context=self._context)
-        await doorbell_runtime.async_arm(self.hass, self._instance, True)
+        await doorbell_runtime.async_arm(
+            self.hass, self._instance, True, armed_by_user_id=str(user_id or "")
+        )
         self._refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:

@@ -50,6 +50,7 @@ access than before. See SEC-20 in ``docs/security-model.md``.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from typing import Any
@@ -73,11 +74,27 @@ class GroupWriteError(Exception):
 
 
 def group_id_for(storage_key: str) -> str:
-    """``finest-<storage key>``: stable for the member's whole life."""
-    slug = re.sub(r"[^a-z0-9_.-]+", "-", str(storage_key or "").strip().lower()).strip("-")
-    if not slug:
+    """``finest-<storage key>``: stable for the member's whole life, and one
+    group per member.
+
+    The id used to be the key with every run of characters outside
+    ``[a-z0-9_.-]`` turned into ``-``: ``ana maria`` and ``ana-maria`` shared
+    one group, so the second member's device list overwrote the first's, and a
+    key with no ASCII letter or digit (``марко``, an adopted login) raised
+    here, outside the fail-safe, and left a limited member in the group they
+    were created in, with control of everything (SEC-57). A key already in
+    that alphabet keeps its id; any other gets a hash of the whole key after a
+    ``~``, which no plain key contains (``config_storage.user_dir_name`` does
+    the same for folders).
+    """
+    key = str(storage_key or "").strip().lower()
+    if not key:
         raise ValueError("A member needs a storage key for a group.")
-    return f"{GROUP_ID_PREFIX}{slug}"
+    slug = re.sub(r"[^a-z0-9_.-]+", "-", key).strip("-")
+    if slug == key:
+        return f"{GROUP_ID_PREFIX}{slug}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return f"{GROUP_ID_PREFIX}{slug or 'member'}~{digest}"
 
 
 def group_name_for(display_name: str, storage_key: str = "") -> str:

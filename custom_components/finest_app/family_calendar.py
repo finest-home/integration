@@ -73,6 +73,11 @@ MAX_LIST_WINDOW = timedelta(days=400)
 #: How long a deletion is remembered for incremental phone sync. A phone
 #: whose cursor is older than this is told to fetch everything again.
 TOMBSTONE_HORIZON = timedelta(days=90)
+#: Deletions remembered at once. Only time pruned them, so adding an event
+#: and deleting it, repeated, grew the store for 90 days (SEC-63). Past this
+#: the oldest go, and a phone syncing from before them is told to start over
+#: (``tombstone_floor``), exactly as one syncing from before the horizon is.
+MAX_TOMBSTONES = 5000
 #: Guard for expansion loops; no real window gets near it.
 _MAX_EXPANSION_STEPS = 20000
 
@@ -822,6 +827,8 @@ class _CalendarState:
         #: the clock steps back (a Pi without an RTC syncing NTP after boot),
         #: so a phone's ``changed_since`` cursor can never skip a change.
         self.last_stamp: datetime | None = None
+        #: Stamp of the newest deletion dropped for room; None when none was.
+        self.tombstone_floor: datetime | None = None
         self.loaded = False
 
 
@@ -855,6 +862,7 @@ async def _async_loaded(hass) -> _CalendarState:
                 state.tombstones = {
                     str(k): str(v) for k, v in raw_tombs.items() if parse_utc(v)
                 }
+            state.tombstone_floor = parse_utc(data.get("tombstone_floor"))
         stamps = [parse_utc(e.get("updated_at")) for e in state.events.values()]
         stamps += [parse_utc(v) for v in state.tombstones.values()]
         stamps = [x for x in stamps if x is not None]
@@ -891,13 +899,26 @@ def _prune_tombstones(state: _CalendarState, now: datetime) -> None:
         for k, v in state.tombstones.items()
         if (parse_utc(v) or now) >= horizon
     }
+    if state.tombstone_floor is not None and state.tombstone_floor < horizon:
+        state.tombstone_floor = None
+    extra = len(state.tombstones) - MAX_TOMBSTONES
+    if extra > 0:
+        oldest = sorted(
+            state.tombstones.items(), key=lambda item: (parse_utc(item[1]) or now, item[0])
+        )[:extra]
+        for key, _stamp_text in oldest:
+            state.tombstones.pop(key, None)
+        dropped = parse_utc(oldest[-1][1]) or now
+        if state.tombstone_floor is None or dropped > state.tombstone_floor:
+            state.tombstone_floor = dropped
 
 
 async def _async_persist(state: _CalendarState, now: datetime) -> None:
     _prune_tombstones(state, now)
-    await state.store.async_save(
-        {"events": state.events, "tombstones": state.tombstones}
-    )
+    payload: dict[str, Any] = {"events": state.events, "tombstones": state.tombstones}
+    if state.tombstone_floor is not None:
+        payload["tombstone_floor"] = state.tombstone_floor.isoformat()
+    await state.store.async_save(payload)
 
 
 def _announce(hass, payloads: list[dict]) -> None:
@@ -932,7 +953,12 @@ async def async_changes_since(
     # Older than the tombstone horizon, deletions are no longer known; newer
     # than anything this home ever handed out, the cursor is not ours (a
     # restored backup, a reset clock). Either way: everything.
-    if since < now - TOMBSTONE_HORIZON or since > ceiling:
+    if (
+        since < now - TOMBSTONE_HORIZON
+        or since > ceiling
+        # Deletions up to the floor were dropped for room (MAX_TOMBSTONES).
+        or (state.tombstone_floor is not None and since <= state.tombstone_floor)
+    ):
         return [dict(e) for e in state.events.values()], [], True
     events = [
         dict(e)

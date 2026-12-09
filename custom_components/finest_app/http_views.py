@@ -33,6 +33,7 @@ import logging
 from homeassistant.components.http import HomeAssistantView
 
 from . import auth_boundaries as authz
+from . import config_storage as fcfg
 from . import owner_resident_storage as ors
 from . import passkey_auth as pkauth
 from . import passkey_host_binding as pkbind
@@ -124,6 +125,41 @@ def _binding_fields(bound_host: str) -> dict[str, str]:
     return {"binding": pkbind.BINDING_V1, "host": bound_host} if bound_host else {}
 
 
+async def _save_row_after_sign_in(hass, server_data: dict, storage_key: str, entry: dict) -> None:
+    """Write the one row a sign-in changed (SEC-71).
+
+    The finish views loaded every row, waited for the signature check in the
+    executor, and then wrote every row back as it had been before the wait.
+    A member paused or removed during that wait was written back as active
+    (and signed in), and any other row changed meanwhile lost the change.
+    The row is now read again after the check and only it is written. Between
+    that read and this write nothing else runs: stored rows are in memory, and
+    Home Assistant's ``Store.async_save`` replaces them before it first waits.
+
+    A row that did not exist yet (the owner's first passkey) also has to be
+    listed in the home's settings, so that one case still writes the whole
+    store, from the copy read after the check.
+    """
+    key = _norm_username(storage_key)
+    listed = server_data.get("__global__", {}).get(fcfg.CONF_USER_STORAGE_KEYS)
+    if isinstance(listed, list) and key in {_norm_username(k) for k in listed}:
+        await fcfg.save_user_entry(hass, DOMAIN, key, entry)
+        return
+    server_data[key] = entry
+    await _persist_config_store(hass, server_data)
+
+
+def _auth_request_refusal(hass, request) -> dict | None:
+    """The per-address budget for unauthenticated sign-in requests (SEC-62),
+    asked before the body is read."""
+    allowed, retry_after = authz.record_auth_request(
+        hass.data.setdefault(DOMAIN, {}), client_ip=authz.request_client_ip(request)
+    )
+    if allowed:
+        return None
+    return {"error": "too_many_attempts", "retry_after": retry_after}
+
+
 class FinestPasskeyEnrollBeginView(HomeAssistantView):
     url = "/api/finest/passkey/enroll_begin"
     name = "api:finest:passkey_enroll_begin"
@@ -131,9 +167,14 @@ class FinestPasskeyEnrollBeginView(HomeAssistantView):
 
     async def post(self, request):
         hass = request.app["hass"]
+        refused = _auth_request_refusal(hass, request)
+        if refused:
+            return self.json(refused, status_code=429)
         try:
             data = await request.json()
         except Exception:
+            return self.json({"error": "bad_json"}, status_code=400)
+        if not isinstance(data, dict):
             return self.json({"error": "bad_json"}, status_code=400)
 
         rp_id, _certs, _origins, _rp_salt = _webauthn_rp_context(hass)
@@ -141,6 +182,9 @@ class FinestPasskeyEnrollBeginView(HomeAssistantView):
         if refusal:
             return self.json(refusal, status_code=401)
 
+        if authz.login_name_too_long(data.get("username")):
+            # Before any limiter keys on it (SEC-62). No login is this long.
+            return self.json({"error": "invalid_enrollment_token"}, status_code=401)
         username = _norm_username(str(data.get("username") or ""))
         enrollment_token = str(data.get("enrollment_token") or "").strip()
         auth = request.headers.get("Authorization", "")
@@ -200,6 +244,7 @@ class FinestPasskeyEnrollBeginView(HomeAssistantView):
                 rp_salt=_webauthn_registration_salt(hass),
                 home_label=home_label,
                 bound_host=bound_host,
+                client=client_ip,
             )
             return self.json(
                 {
@@ -256,6 +301,7 @@ class FinestPasskeyEnrollBeginView(HomeAssistantView):
                 rp_salt=_webauthn_registration_salt(hass),
                 home_label=home_label,
                 bound_host=bound_host,
+                client=authz.request_client_ip(request),
             )
             return self.json(
                 {
@@ -281,9 +327,14 @@ class FinestPasskeyEnrollFinishView(HomeAssistantView):
 
     async def post(self, request):
         hass = request.app["hass"]
+        refused = _auth_request_refusal(hass, request)
+        if refused:
+            return self.json(refused, status_code=429)
         try:
             data = await request.json()
         except Exception:
+            return self.json({"error": "bad_json"}, status_code=400)
+        if not isinstance(data, dict):
             return self.json({"error": "bad_json"}, status_code=400)
 
         challenge_id = str(data.get("challenge_id") or "").strip()
@@ -406,8 +457,9 @@ class FinestPasskeyEnrollFinishView(HomeAssistantView):
             sign_count=verified["sign_count"],
             transports=verified.get("transports"),
         )
-        server_data[_norm_username(username)] = entry
-        await _persist_config_store(hass, server_data)
+        # Loaded after the check above and written before anything else can
+        # run: a ticket is spent once, and nobody else's row is rewritten.
+        await _save_row_after_sign_in(hass, server_data, username, entry)
         await _clear_user_session_mailbox(hass, username)
         authz.clear_forge_token_failures(
             domain_data,
@@ -442,10 +494,19 @@ class FinestPasskeyLoginBeginView(HomeAssistantView):
 
     async def post(self, request):
         hass = request.app["hass"]
+        refused = _auth_request_refusal(hass, request)
+        if refused:
+            return self.json(refused, status_code=429)
         try:
             data = await request.json()
         except Exception:
             return self.json({"error": "bad_json"}, status_code=400)
+        if not isinstance(data, dict):
+            return self.json({"error": "bad_json"}, status_code=400)
+        if authz.login_name_too_long(data.get("username")):
+            # Before any limiter keys on it (SEC-62). No login is this long,
+            # so it is answered like any name the home does not have.
+            return self.json({"error": "no_invite"}, status_code=401)
         username = _norm_username(str(data.get("username") or ""))
         blocked, client_ip = _passkey_rate_limit_block(
             hass, request, username or "__home_login__"
@@ -515,6 +576,7 @@ class FinestPasskeyLoginBeginView(HomeAssistantView):
             rp_id=rp_id,
             allow_credential_ids=allow_ids,
             bound_host=bound_host,
+            client=client_ip,
         )
         payload = {
             "challenge_id": challenge_id,
@@ -534,9 +596,14 @@ class FinestPasskeyLoginFinishView(HomeAssistantView):
 
     async def post(self, request):
         hass = request.app["hass"]
+        refused = _auth_request_refusal(hass, request)
+        if refused:
+            return self.json(refused, status_code=429)
         try:
             data = await request.json()
         except Exception:
+            return self.json({"error": "bad_json"}, status_code=400)
+        if not isinstance(data, dict):
             return self.json({"error": "bad_json"}, status_code=400)
 
         challenge_id = str(data.get("challenge_id") or "").strip()
@@ -645,6 +712,18 @@ class FinestPasskeyLoginFinishView(HomeAssistantView):
             _LOGGER.debug("webauthn login verify failed", exc_info=True)
             return self.json({"error": "invalid_assertion"}, status_code=401)
 
+        # The check above ran in the executor, and the row was read before
+        # it. Read it again: whoever was paused, removed or had this passkey
+        # taken away meanwhile is not signed in, and is not written back as
+        # they were (SEC-71).
+        server_data = await _load_config_store(hass)
+        entry = _get_user_entry(server_data, storage_key)
+        policy = _passkey_policy_error(hass, server_data, storage_key, entry)
+        if policy:
+            return self.json({"error": policy}, status_code=401)
+        if not isinstance(entry, dict) or pkauth.find_passkey(entry, credential_id) is None:
+            return self.json({"error": "no_passkey"}, status_code=401)
+
         pkauth.update_passkey_sign_count(entry, credential_id, new_count)
         if device_id:
             pkauth.set_passkey_device_id(entry, credential_id, device_id)
@@ -653,8 +732,7 @@ class FinestPasskeyLoginFinishView(HomeAssistantView):
             # token that is stale, spent, or minted for another row must not
             # turn a good login into a failure.
             pkauth.consume_enrollment_ticket(entry, enrollment_token)
-        server_data[_norm_username(storage_key)] = entry
-        await _persist_config_store(hass, server_data)
+        await _save_row_after_sign_in(hass, server_data, storage_key, entry)
         await _clear_user_session_mailbox(hass, storage_key)
 
         try:

@@ -381,9 +381,12 @@ async def async_apply_member_group(
 
     if hand_set_read_only:
         return STATUS_KEPT_READ_ONLY
-    group_id = ha_groups.group_id_for(key)
-    name = ha_groups.group_name_for(display_name, key)
+    group_id = ""
     try:
+        # Inside the fail-safe: a key the id cannot be made from must leave
+        # the member read-only, not in the group they were created in (SEC-57).
+        group_id = ha_groups.group_id_for(key)
+        name = ha_groups.group_name_for(display_name, key)
         policy = member_policy(hass, slot)
         _group, changed = await ha_groups.async_upsert_group(hass, group_id, name, policy)
         moved = current != [group_id]

@@ -1,8 +1,8 @@
 # Finest for Home Assistant
 
-The Finest integration for Home Assistant. The Finest Home app for iPhone, iPad and Android needs it: the app talks to your Home Assistant through this integration.
+The Finest Home app for iPhone, iPad and Android needs this integration: the app talks to your Home Assistant through it.
 
-Website: [finest.rs](https://finest.rs). Documentation: [docs.finest.rs](https://docs.finest.rs).
+The app: [app.finest.rs](https://app.finest.rs). Documentation: [docs.finest.rs](https://docs.finest.rs).
 
 ## Requirements
 

@@ -48,6 +48,9 @@ MAX_DELAY_SECONDS = 24 * 3600
 
 #: Pending timers a home may hold; each save rewrites and broadcasts them all.
 MAX_PENDING_TASKS = 200
+#: ... and how many of them one person may hold, so one member cannot use up
+#: everyone's (SEC-63).
+MAX_PENDING_TASKS_PER_USER = 50
 
 #: ``hass.data[DOMAIN][FIRE_GUARD_KEY]``: ``async (hass, task) -> (ok, context)``,
 #: asked before a timer switches anything (ws_scheduled_toggles). Timers fire
@@ -281,6 +284,19 @@ async def set_task(
         and len(_tasks(hass)) >= MAX_PENDING_TASKS
     ):
         raise ValueError("Too many timers are set. Cancel one first.")
+    owner_id = str(created_by_user_id or "").strip()
+    if (
+        owner_id
+        and task_key(entity_id, norm_action) not in _tasks(hass)
+        and sum(
+            1
+            for held in _tasks(hass).values()
+            if isinstance(held, dict)
+            and str(held.get("created_by_user_id") or "") == owner_id
+        )
+        >= MAX_PENDING_TASKS_PER_USER
+    ):
+        raise ValueError("You have too many timers set. Cancel one first.")
 
     now = dt_util.utcnow()
     other = _other_task(hass, entity_id, norm_action)

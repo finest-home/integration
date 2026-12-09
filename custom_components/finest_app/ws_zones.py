@@ -22,6 +22,7 @@ import logging
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
+from homeassistant.components.zone.const import DATA_ZONE
 from homeassistant.const import CONF_ID, CONF_NAME, CONF_LATITUDE, CONF_LONGITUDE, CONF_RADIUS, CONF_ICON
 
 from .ws_auth import _authorize_owner_or_error
@@ -30,11 +31,13 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _finest_zone_storage_collection(hass):
-    try:
-        from homeassistant.components.zone import DATA_ZONE_STORAGE_COLLECTION
-    except ImportError:
-        return None
-    return hass.data.get(DATA_ZONE_STORAGE_COLLECTION)
+    """The zones Home Assistant stores (the ones its UI can edit), or None
+    while the zone integration is not set up. Home Assistant keeps them on
+    ``ZoneData``; the ``DATA_ZONE_STORAGE_COLLECTION`` key this used to import
+    no longer exists, which made every zone add and delete answer
+    "zone_unavailable"."""
+    data = hass.data.get(DATA_ZONE)
+    return getattr(data, "storage_collection", None)
 
 
 def _zone_entity_id_from_storage_id(zone_id: str) -> str:

@@ -1108,7 +1108,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   _fmtTs(ts) {
@@ -1195,18 +1196,23 @@ const ENTITY_LABELS_BATCH_MAX = 50;
           gap: 16px;
           margin: 0 auto 14px;
         }
-        /* The Finest mark, as on the app's tablet panel: the rings as drawn,
-           the wordmark in the theme's text colour so it reads on a light
-           Home Assistant too, then a hairline. Two layers cut once at 3x from
-           the brand artwork (www/brand/, the app's panel_logo_* files);
-           shrinking the full artwork smudges the thin rings. Hidden on narrow
-           screens, like the app's narrow chrome. */
+        /* The Finest logo, then a hairline. panel-logo.png is the brand's
+           horizontal artwork (Logos/Horizontalni, "Artboard 12") cropped to
+           its own extent at 3x; panel-logo-text.png is its white wordmark
+           cut from the same canvas, laid over it in the theme's text colour
+           so the wordmark reads on a light Home Assistant too. Hidden on
+           narrow screens, like the app's narrow chrome. */
         .panel-head-lead { display: flex; align-items: center; gap: 16px; min-width: 0; }
         .finest-mark {
           position: relative; flex: none;
           height: 48px; width: calc(48px * 1837 / 730);
         }
-        .finest-mark > * { position: absolute; inset: 0; width: 100%; height: 100%; }
+        /* margin and max-width: the panel's bare img rule (margin 12px 0)
+           pushed the artwork a quarter of its height below the wordmark. */
+        .finest-mark > * {
+          position: absolute; inset: 0; width: 100%; height: 100%;
+          margin: 0; max-width: none;
+        }
         .finest-mark-text {
           background-color: var(--f-text);
           -webkit-mask: url("/api/finest_app/static/brand/panel-logo-text.png") center / 100% 100% no-repeat;
@@ -2902,7 +2908,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       <div class="panel-head">
         <div class="panel-head-lead">
         <div class="finest-mark" role="img" aria-label="Finest">
-          <img src="/api/finest_app/static/brand/panel-logo-rings.png" alt="" />
+          <img src="/api/finest_app/static/brand/panel-logo.png" alt="" />
           <span class="finest-mark-text"></span>
         </div>
         <span class="finest-mark-rule" aria-hidden="true"></span>
@@ -2996,6 +3002,13 @@ const ENTITY_LABELS_BATCH_MAX = 50;
             Alarmo is already installed in this Home Assistant, so the Finest alarm can't be turned
             on: it would replace that Alarmo and take over its setup. Keep using your Alarmo, or
             remove it first. <a class="learn-more" href="https://docs.finest.rs/panel/home#if-you-already-use-alarmo" target="_blank" rel="noopener noreferrer">Why</a>
+          </p>
+          <p class="settings-note" id="settings-alarm-why-finest" hidden>
+            We recommend Finest's copy. In the Alarmo you installed, anyone who can sign in to Home
+            Assistant can change the alarm's settings and codes, nothing limits how many PINs
+            someone can try, and Alarmo's notification actions disarm without asking for the PIN.
+            Finest's copy closes all three, and Finest adds its alarm alert only when Alarm system
+            is on. <a class="learn-more" href="https://docs.finest.rs/panel/home#finests-alarmo-or-your-own" target="_blank" rel="noopener noreferrer">Finest's Alarmo or your own</a>
           </p>
         </div>
         <div class="form-section">
@@ -4421,7 +4434,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   _scopeLabel(scopeId) {
@@ -6626,6 +6640,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       alarmEngine.disabled = blocked;
       const note = root.getElementById("settings-alarm-conflict");
       if (note) note.hidden = !blocked;
+      const whyFinest = root.getElementById("settings-alarm-why-finest");
+      if (whyFinest) whyFinest.hidden = !blocked;
     }
     const calendarEntity = root.getElementById("settings-calendar-ha-entity");
     if (calendarEntity) {

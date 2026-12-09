@@ -492,7 +492,19 @@ async def async_handle_presence_event(
         return
 
     if definition_id == DEFINITION_ARRIVAL:
-        if _panel_state(hass) in ("disarmed", ""):
+        state = _panel_state(hass)
+        if state in ("disarmed", ""):
+            return
+        if state == "triggered":
+            # An arrival is a phone saying where it is, and a resident's phone
+            # (or whoever holds its Mobile App registration) can say anything.
+            # That is the feature's known price while the house is merely
+            # armed; it must not also be a way to silence an alarm that is
+            # going off (SEC-70). That takes the PIN or the app.
+            _LOGGER.warning(
+                "Finest alarm: somebody arrived while the alarm was going off; "
+                "it was not disarmed automatically"
+            )
             return
         await falarm.async_disarm(hass)
         return

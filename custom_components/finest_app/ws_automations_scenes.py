@@ -42,6 +42,7 @@ from homeassistant.components import websocket_api
 import voluptuous as vol
 
 from . import automation_notification_storage as anotif
+from . import automation_scope
 from . import owner_ha_proxy as ohp
 from . import scene_bootstrap
 from . import owner_resident_storage as ors
@@ -462,6 +463,15 @@ async def ws_delete_automation_config(hass, connection, msg):
     automation_id = str(msg.get("automation_id") or "").strip()
     if not automation_id:
         connection.send_error(msg["id"], "invalid_request", "No automation was selected.")
+        return
+    if automation_scope.is_system_automation_id(automation_id):
+        # The alarm's, the doorbell's: removed with their own commands, which
+        # also clear what they own. Nothing rebuilt one deleted here (SEC-59).
+        connection.send_error(
+            msg["id"],
+            "forbidden",
+            "This automation belongs to Finest and cannot be deleted here.",
+        )
         return
 
     try:

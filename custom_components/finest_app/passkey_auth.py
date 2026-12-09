@@ -588,13 +588,31 @@ def challenge_store(hass_data: dict) -> dict[str, dict[str, Any]]:
     return store
 
 
-def _prune_challenges(store: dict[str, dict[str, Any]], now: float) -> None:
+#: Challenges kept at once, and how many of them one caller's address may
+#: hold (SEC-62). A begin call is unauthenticated and each one left a record
+#: for five minutes; nothing limited how many. A caller over their share loses
+#: their own oldest; a full store loses its oldest, which takes many addresses
+#: to turn against somebody else's sign-in.
+MAX_CHALLENGES = 2000
+MAX_CHALLENGES_PER_CLIENT = 24
+
+
+def _prune_challenges(
+    store: dict[str, dict[str, Any]], now: float, *, client: str = ""
+) -> None:
     expired = [
         cid
         for cid, rec in store.items()
         if not isinstance(rec, dict) or float(rec.get("expires_at") or 0) < now
     ]
     for cid in expired:
+        store.pop(cid, None)
+    # Room for the one about to be added. The store is in issue order.
+    if client:
+        own = [cid for cid, rec in store.items() if rec.get("client") == client]
+        for cid in own[: max(0, len(own) - (MAX_CHALLENGES_PER_CLIENT - 1))]:
+            store.pop(cid, None)
+    for cid in list(store)[: max(0, len(store) - (MAX_CHALLENGES - 1))]:
         store.pop(cid, None)
 
 
@@ -625,9 +643,13 @@ def issue_registration_challenge(
     rp_salt: str = "",
     home_label: str = "",
     bound_host: str = "",
+    client: str = "",
     now: float | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Return (challenge_id, publicKeyCredentialCreationOptions JSON dict).
+
+    ``client`` is the caller's address as the limiters count it; it bounds how
+    many live challenges that caller holds (:data:`MAX_CHALLENGES_PER_CLIENT`).
 
     With ``bound_host`` (host-v1, passkey_host_binding.py) the options carry
     the server's random value; the authenticator signs the challenge derived
@@ -635,7 +657,7 @@ def issue_registration_challenge(
     """
     current = now if now is not None else time.time()
     store = challenge_store(hass_data)
-    _prune_challenges(store, current)
+    _prune_challenges(store, current, client=client)
     exclude = []
     for cid in exclude_credential_ids or []:
         try:
@@ -665,6 +687,7 @@ def issue_registration_challenge(
         "challenge": bytes_to_base64url(options.challenge),
         "rp_id": rp_id,
         "bound_host": bound_host,
+        "client": client,
         "expires_at": current + CHALLENGE_TTL_SEC,
     }
     return challenge_id, _options_json_for_clients(options)
@@ -677,15 +700,16 @@ def issue_authentication_challenge(
     rp_id: str,
     allow_credential_ids: list[str],
     bound_host: str = "",
+    client: str = "",
     now: float | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Return (challenge_id, publicKeyCredentialRequestOptions JSON dict).
 
-    ``bound_host``: see :func:`issue_registration_challenge`.
+    ``bound_host`` and ``client``: see :func:`issue_registration_challenge`.
     """
     current = now if now is not None else time.time()
     store = challenge_store(hass_data)
-    _prune_challenges(store, current)
+    _prune_challenges(store, current, client=client)
     allow = []
     for cid in allow_credential_ids:
         try:
@@ -704,6 +728,7 @@ def issue_authentication_challenge(
         "challenge": bytes_to_base64url(options.challenge),
         "rp_id": rp_id,
         "bound_host": bound_host,
+        "client": client,
         "expires_at": current + CHALLENGE_TTL_SEC,
     }
     return challenge_id, _options_json_for_clients(options)

@@ -120,7 +120,7 @@ CAPABILITY_PUSH_RELAY_E2E = "push_relay_e2e"
 # finest_app/subscribe_entitlement_changes: the home forwards
 # finest_app_entitlement_changed ({"reason": ...}) when the push relay first
 # refuses a phone because the home or the phone is locked (refund, chargeback,
-# trial already used, failed attestation, any locked standing), and open apps
+# failed attestation, any locked standing), and open apps
 # fetch their entitlement again at once. Gated because an older appliance
 # rejects the command; those apps keep to their own refresh schedule.
 CAPABILITY_ENTITLEMENT_EVENTS = "entitlement_events"

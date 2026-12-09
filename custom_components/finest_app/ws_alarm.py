@@ -39,11 +39,18 @@ _LOGGER = logging.getLogger(__name__)
 )
 @websocket_api.async_response
 async def ws_alarm_get_overview(hass, connection, msg):
-    _, code, err = await _authorize_session_user_or_error(
+    ws_user, code, err = await _authorize_session_user_or_error(
         hass, connection, msg, msg["username"]
     )
     if code:
         connection.send_error(msg["id"], code, err)
+        return
+    from . import permissions as fperm  # noqa: PLC0415
+
+    if await fperm.async_user_is_inactive(hass, ws_user):
+        # Paused, ended or expired: which sensors guard the home and whether
+        # a PIN is set are no longer theirs to ask (SEC-60).
+        connection.send_error(msg["id"], "permission_denied", "Your access is paused.")
         return
     connection.send_result(msg["id"], await alarm.async_build_overview(hass))
 

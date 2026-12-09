@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -131,11 +132,26 @@ def write_atomic(path: Path, data: bytes, mode: int) -> None:
 # Challenge broker: backend-api over HTTPS
 
 
+#: What the address the home token is posted to may look like. ``requests``
+#: ends a host at a backslash where ``urlsplit`` does not, which is how an
+#: address that read as ``*.finest.rs`` was posted elsewhere (SEC-64). The
+#: setting is checked where it is saved and read (stats_settings); this is the
+#: same shape checked again at the one place the token leaves through
+#: ``requests``, on the whole URL it is about to use.
+_BROKER_URL_RE = re.compile(
+    r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::(?P<port>[0-9]{1,5}))?(?:/[A-Za-z0-9._~-]+)*"
+)
+
+
 class ChallengeBroker:
     """Posts challenge values to backend-api with the home token."""
 
     def __init__(self, backend_url: str, home_token: str, path: str, *, post: Callable | None = None):
         self._base = backend_url.rstrip("/") + "/" + path.strip("/")
+        shape = _BROKER_URL_RE.fullmatch(self._base)
+        port = shape.group("port") if shape else None
+        if shape is None or ".." in self._base or (port and not 0 < int(port) < 65536):
+            raise ValueError("The cloud address is not a plain https address.")
         self._token = home_token
         if post is None:
             import requests
@@ -214,7 +230,8 @@ def issue_certificate(req: IssueRequest, broker: ChallengeBroker, *, acme_client
     except errors.Error as err:
         raise CertError(f"could not reach Let's Encrypt: {err}") from err
 
-    key = ec.generate_private_key(ec.SECP256R1())
+    # P-384 (192-bit), as the Finest doors serve since 2026-12-08.
+    key = ec.generate_private_key(ec.SECP384R1())
     key_pem = key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
@@ -387,7 +404,15 @@ async def async_maybe_renew(hass, *, acme_path: str, backend_url: str, home_toke
         cert_path=cert_path,
         key_path=key_path,
     )
-    broker = ChallengeBroker(backend_url, home_token, acme_path)
+    try:
+        broker = ChallengeBroker(backend_url, home_token, acme_path)
+    except ValueError:
+        _LOGGER.error(
+            "Finest: the certificate was not renewed because the cloud address "
+            "saved for this home is not a plain https address. Check it in the "
+            "Finest panel."
+        )
+        return {"action": "skipped", "reason": "bad_backend_url"}
 
     def _issue() -> str | None:
         try:

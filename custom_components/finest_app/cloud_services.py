@@ -23,6 +23,7 @@ starts from the last known list rather than from nothing.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -116,7 +117,7 @@ async def _async_fetch(hass) -> frozenset[str] | None:
     """Ask the account service. None when the home is not connected yet or
     the answer could not be had; the caller keeps what it knew."""
     options = fstats.normalize_stats_options(await fstats.get_from_global(hass))
-    base = str(options.get(fstats.CONF_STATS_BACKEND_URL) or "").rstrip("/")
+    base = fstats.effective_stats_backend_url(options.get(fstats.CONF_STATS_BACKEND_URL))
     token = str(options.get(fstats.CONF_STATS_HOME_TOKEN) or "")
     if not base or not token:
         return None
@@ -135,6 +136,11 @@ async def _async_fetch(hass) -> frozenset[str] | None:
         _LOGGER.debug("Finest cloud services: request failed: %s", err)
         return None
     return parse_services(body)
+
+
+#: How often a member's "ask now" reaches the account service.
+MEMBER_REFRESH_MIN_INTERVAL_SEC = 60
+_LAST_ASKED_KEY = "cloud_services_member_asked_at"
 
 
 async def async_refresh(hass) -> frozenset[str] | None:
@@ -184,7 +190,17 @@ async def _async_answer_refresh(hass, connection, msg) -> None:
     if getattr(connection, "user", None) is None:
         connection.send_error(msg["id"], "user_not_found", "You are not signed in.")
         return
-    services = await async_refresh(hass)
+    # Any member may ask, and each ask was a request to the account service
+    # carrying the home's token; a loop of them was the home hammering it
+    # (SEC-63). Asked again within the minute, the answer is what is known.
+    root = hass.data.setdefault(DOMAIN, {})
+    now = time.monotonic()
+    last = root.get(_LAST_ASKED_KEY)
+    if isinstance(last, (int, float)) and now - last < MEMBER_REFRESH_MIN_INTERVAL_SEC:
+        services = current(hass)
+    else:
+        root[_LAST_ASKED_KEY] = now
+        services = await async_refresh(hass)
     connection.send_result(
         msg["id"],
         {"services": sorted(services or ()), "known": services is not None},

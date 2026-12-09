@@ -682,13 +682,89 @@ async def _session_is_main_owner(hass, data: dict, session_user) -> bool:
     return False
 
 
+def _target_row_names(hass, data: dict, person_id: str = "", target_username: str = "") -> set[str]:
+    """Every login name a command addressed to this person can land on.
+
+    A handler finds its row with ``_find_slot_storage_key_by_person_entity_id``,
+    which answers for every alias of a row: ``person.<row key>`` always, the
+    row's stored person id, and the person Home Assistant resolves for it. The
+    guards compared the id in the request with the owner's *resolved* person id
+    only, so a co-owner who sent ``person.<owner login>`` for an owner whose
+    person is ``person.<something else>`` (login ``stefan``, person
+    ``person.stefan_p``; an email login; a login with a dot) passed the guard
+    and still reached the owner's row (SEC-50). The guard now reads the target
+    the way the handler does.
+    """
+    names: set[str] = set()
+    uname = _norm_username(target_username) if target_username else ""
+    if uname:
+        names.add(uname)
+    pid = str(person_id or "").strip().lower()
+    if not pid.startswith("person."):
+        return names
+    derived = _norm_username(_derived_slot_username(pid))
+    if derived:
+        # Handlers fall back to this when no row matches.
+        names.add(derived)
+    if isinstance(data, dict):
+        for key, entry in data.items():
+            if not isinstance(key, str) or not isinstance(entry, dict):
+                continue
+            if not fcfg.is_user_storage_key(key):
+                continue
+            if not (
+                _person_entity_id_matches_storage_row(hass, data, key, pid, entry)
+                or _person_entity_id_matches_storage_row(None, data, key, pid, entry)
+            ):
+                continue
+            names.add(_norm_username(key))
+            slot_username = _norm_username(str(entry.get("username") or ""))
+            if slot_username:
+                names.add(slot_username)
+    names.discard("")
+    return names
+
+
+def _target_owner_roles(
+    hass, data: dict, person_id: str = "", target_username: str = ""
+) -> tuple[bool, bool]:
+    """(is the owner, is a co-owner and not the owner) for a command's target.
+
+    True when the person id in the request is the owner's, or when any row the
+    request can land on (``_target_row_names``) is a configured owner login.
+    Names are compared the way ``_session_is_main_owner`` compares them
+    (``_login_ids_match``), so the target of a command and the session that may
+    run it are judged by one rule.
+    """
+    pid = str(person_id or "").strip().lower()
+    is_main = False
+    is_co = False
+    if pid.startswith("person."):
+        is_main = _person_id_is_main_owner(data, pid, hass=hass)
+        is_co = _person_id_in_co_owner_list(
+            pid, _co_owner_person_ids_from_data(data, hass=hass)
+        )
+    names = _target_row_names(hass, data, pid, target_username)
+    if names:
+        owners = {_norm_username(u) for u in _owner_usernames_from_data(data, hass=hass)}
+        co_owners = {
+            _norm_username(u) for u in _co_owner_usernames_from_data(data, hass=hass)
+        }
+        owners.discard("")
+        co_owners.discard("")
+        is_main = is_main or any(_login_ids_match(n, o) for n in names for o in owners)
+        is_co = is_co or any(_login_ids_match(n, c) for n in names for c in co_owners)
+    return is_main, (is_co and not is_main)
+
+
 async def _authorize_co_owner_access_management_or_error(
     hass, data: dict, connection, msg, username: str, person_id: str
 ) -> tuple[str | None, str | None]:
     """Block pausing the owner; co-owners may only be managed by the owner."""
-    if _person_id_is_main_owner(data, person_id, hass=hass):
+    is_main, is_co = _target_owner_roles(hass, data, person_id)
+    if is_main:
         return "forbidden", "The owner cannot be paused."
-    if _person_id_is_co_owner_only(data, person_id, hass=hass):
+    if is_co:
         ws_user = getattr(connection, "user", None)
         if not await _session_is_main_owner(hass, data, ws_user):
             return "forbidden", "Only the owner can manage co-owner access."
@@ -709,30 +785,24 @@ async def _authorize_owner_target_or_error(
     ws_user = getattr(connection, "user", None)
     pid = str(person_id or "").strip().lower()
     uname = _norm_username(target_username) if target_username else ""
-    if uname and uname in {
-        _norm_username(c) for c in _session_identity_candidates(ws_user)
-    }:
-        return None, None
-    is_main = False
-    is_co = False
-    if pid.startswith("person."):
-        is_main = _person_id_is_main_owner(data, pid, hass=hass)
-        is_co = _person_id_is_co_owner_only(data, pid, hass=hass)
-    if uname:
-        owners = {_norm_username(u) for u in _owner_usernames_from_data(data, hass=hass)}
-        co_owners = {
-            _norm_username(u) for u in _co_owner_usernames_from_data(data, hass=hass)
-        }
-        is_main = is_main or uname in owners
-        is_co = is_co or (uname in co_owners and uname not in owners)
+    is_main, is_co = _target_owner_roles(hass, data, pid, uname)
     if not (is_main or is_co):
         return None, None
     if await _session_is_main_owner(hass, data, ws_user):
         return None, None
+    if is_main:
+        # Not the owner's session, so not "themselves" either: an alias of the
+        # owner's row is never the caller's own (SEC-50).
+        return "forbidden", "Only the owner can do this for the owner."
+    # A co-owner acting on themselves. Their own login names only: a name
+    # derived from an email (alice from alice@b.com) is not proof of being alice.
+    own_logins = _session_logins_for_owner_matching(
+        {_norm_username(c) for c in _session_identity_candidates(ws_user)}
+    )
+    if own_logins & _target_row_names(hass, data, pid, uname):
+        return None, None
     if pid and await _resolve_person_entity_for_session_user(hass, ws_user) == pid:
         return None, None
-    if is_main:
-        return "forbidden", "Only the owner can do this for the owner."
     return "forbidden", "Only the owner can manage co-owner access."
 
 
@@ -852,7 +922,10 @@ def _find_slot_storage_key_for_session(
         return ""
     session_user_id = _norm_loose_id(getattr(session_user, "id", "") or "")
     session_candidates = {_norm_username(c) for c in _session_identity_candidates(session_user)}
-    for direct in session_candidates:
+    # The logins it signed in with first, then names derived from an email;
+    # set order made the answer differ between restarts (SEC-56).
+    exact_logins = _session_logins_for_owner_matching(session_candidates)
+    for direct in (*sorted(exact_logins), *sorted(session_candidates - exact_logins)):
         if not direct:
             continue
         entry = data.get(direct) if isinstance(data, dict) else None

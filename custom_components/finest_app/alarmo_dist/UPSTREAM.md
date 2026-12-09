@@ -10,8 +10,9 @@ appliance (see `docs/alarm.md`).
 | | |
 |---|---|
 | Upstream | https://github.com/nielsfaber/alarmo |
-| Version | 1.10.19 |
-| Commit | 169e134f4b70d87aae36ba54a72a398ecc960afd |
+| Version | 1.10.20 |
+| Commit | 183f4e9b8f3e1d8a99b66ad641de28bce86fb645 |
+| Archive sha256 | 814a40f063ed30b5b0b3419692e06d10965c371685ed2586ee23529ae69491aa (`tool/vendor_alarmo.py 1.10.20 <sha256>`) |
 | Vendored from | `custom_components/alarmo/` (full tree, including `frontend/`) |
 
 ## Finest patches
@@ -69,7 +70,10 @@ five patches as executable transforms (each anchored and count-verified;
 it fails loudly rather than vendor an unpatched copy), and replaces `alarmo/`.
 Then:
 
-1. Update the version + commit in this file.
+1. Update the version, commit and archive sha256 in this file, and the version and
+   release-notes link on docs.finest.rs/panel/home#finests-alarmo-or-your-own,
+   which also lists the five patches: change that list too when a patch is added
+   or dropped.
 2. Run `pytest tests -q` — `test_alarmo_vendor.py` re-checks the markers and
    the manifest.
 3. Commit the tree and ship as a normal integration release; `alarm_engine.py`

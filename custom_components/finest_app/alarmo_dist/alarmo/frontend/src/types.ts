@@ -31,6 +31,7 @@ export interface HomeAssistant {
   states: HassEntities;
   services: HassServices;
   localize: (key: string, ...args: any[]) => string;
+  formatEntityState: (stateObj: HassEntity, state?: string) => string;
   translationMetadata: {
     fragments: string[];
     translations: {
@@ -111,7 +112,7 @@ export type AlarmoSensor = {
   auto_bypass_modes: EArmModes[];
   area?: string;
   enabled: boolean;
-  group?: string | null;
+  groups?: string[];
   new_entity_id?: string;
   entry_delay: number | null;
   delay_on: number | null;

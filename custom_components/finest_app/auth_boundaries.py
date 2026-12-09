@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import time
 from collections.abc import Callable
 from typing import Any
@@ -11,6 +13,148 @@ FORGE_TOKEN_FAILURE_WINDOW_SEC = 300
 FORGE_TOKEN_LOCKOUT_SEC = 900
 
 _RATE_DATA_KEY = "forge_token_rate_limit"
+
+# --- What the sign-in limiters may hold (SEC-62) -----------------------------
+#
+# The sign-in views take no login, so everything they remember is remembered
+# for a stranger. Each limiter kept a dict keyed by the caller's address and
+# the name they typed: a name of any length (Home Assistant takes a 16 MiB
+# body) became a key, one IPv6 /64 was 2^64 different callers, the failure map
+# was cleared only by a successful sign-in, and a begin call without a name
+# cost nothing at all.
+
+#: Longer than any Home Assistant login. A longer name is refused before a
+#: limiter sees it; one that reaches a key anyway is hashed.
+MAX_LOGIN_NAME_CHARS = 128
+
+#: Entries one limiter map keeps. Past it, entries with nothing left to say go
+#: first, then the oldest.
+MAX_LIMITER_ENTRIES = 4096
+
+#: Unauthenticated sign-in requests one address may make. A sign-in is two; a
+#: household behind one address signing every phone back in is a few dozen.
+AUTH_REQUEST_LIMIT = 90
+AUTH_REQUEST_WINDOW_SEC = 60
+
+_REQUEST_DATA_KEY = "auth_request_rate_limit"
+
+
+def login_name_too_long(raw: Any) -> bool:
+    return len(str(raw or "")) > MAX_LOGIN_NAME_CHARS
+
+
+def limiter_address(raw: Any) -> str:
+    """The address a limiter counts by.
+
+    An IPv6 caller owns their whole /64 (it is what one home or one phone is
+    given), so they are counted as that network; counted by address they had
+    as many separate budgets as they cared to use. IPv4 and anything that is
+    not an address are kept as they are, bounded in length.
+    """
+    text = str(raw or "").strip().lower()
+    if not text:
+        return "unknown"
+    try:
+        address = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return text[:64]
+    if address.version == 6:
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.ip_network((address, 64), strict=False))
+    return str(address)
+
+
+def _limiter_name(user: str) -> str:
+    if len(user) <= MAX_LOGIN_NAME_CHARS:
+        return user
+    return "#" + hashlib.sha256(user.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _trim_limiter(bucket: dict, current: float, live: Callable[[Any, float], bool]) -> None:
+    """Keep a limiter map under :data:`MAX_LIMITER_ENTRIES`."""
+    if len(bucket) <= MAX_LIMITER_ENTRIES:
+        return
+    for key in [k for k, entry in bucket.items() if not live(entry, current)]:
+        bucket.pop(key, None)
+    if len(bucket) <= MAX_LIMITER_ENTRIES:
+        return
+    overflow = len(bucket) - (MAX_LIMITER_ENTRIES * 3) // 4
+
+    def _locked(entry: Any) -> bool:
+        try:
+            return isinstance(entry, dict) and float(entry.get("locked_until") or 0) > current
+        except (TypeError, ValueError):
+            return False
+
+    # Oldest first, and a standing lockout last: filling the map must not be
+    # a way to lift one.
+    ordered = [k for k, e in bucket.items() if not _locked(e)] + [
+        k for k, e in bucket.items() if _locked(e)
+    ]
+    for key in ordered[:overflow]:
+        bucket.pop(key, None)
+
+
+def _failure_entry_live(entry: Any, current: float) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    try:
+        if float(entry.get("locked_until") or 0) > current:
+            return True
+        return any(
+            current - float(ts) <= FORGE_TOKEN_FAILURE_WINDOW_SEC
+            for ts in entry.get("failures") or []
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _probe_entry_live(entry: Any, current: float) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    try:
+        if float(entry.get("locked_until") or 0) > current:
+            return True
+        seen = entry.get("usernames")
+        return isinstance(seen, dict) and any(
+            current - float(ts) <= IDENTITY_PROBE_WINDOW_SEC for ts in seen.values()
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def record_auth_request(
+    hass_data: dict, *, client_ip: str, now: float | None = None
+) -> tuple[bool, int | None]:
+    """Count one unauthenticated sign-in request against its address.
+
+    Asked before the body is read. The other two limiters count failures and
+    distinct names; a caller who sent no name, or never finished, was counted
+    by neither while each call cost a challenge record and a parse of whatever
+    they sent. Returns ``(allowed, retry_after_seconds)``.
+    """
+    current = now if now is not None else time.time()
+    bucket = hass_data.setdefault(_REQUEST_DATA_KEY, {})
+    if not isinstance(bucket, dict):
+        bucket = {}
+        hass_data[_REQUEST_DATA_KEY] = bucket
+    ip = limiter_address(client_ip)
+    entry = bucket.get(ip)
+    if not isinstance(entry, dict) or current - float(entry.get("since") or 0) >= AUTH_REQUEST_WINDOW_SEC:
+        entry = {"since": current, "count": 0}
+    entry["count"] = int(entry.get("count") or 0) + 1
+    bucket.pop(ip, None)
+    bucket[ip] = entry  # newest last, so the oldest is what a full map drops
+    _trim_limiter(
+        bucket,
+        current,
+        lambda e, at: isinstance(e, dict)
+        and at - float(e.get("since") or 0) < AUTH_REQUEST_WINDOW_SEC,
+    )
+    if entry["count"] > AUTH_REQUEST_LIMIT:
+        return False, max(1, int(entry["since"] + AUTH_REQUEST_WINDOW_SEC - current))
+    return True, None
 
 
 def resolve_self_device_qr_target(
@@ -40,7 +184,12 @@ def resolve_self_device_qr_target(
     spoofed = norm_username(spoofed_username) if spoofed_username else ""
     if spoofed and spoofed not in candidates:
         return None, "forbidden", "You can only create a sign-in QR code for your own account."
-    preferred = spoofed if spoofed else next(iter(sorted(candidates)))
+    # The login the session signed in with, not a name derived from it:
+    # sorted() put "alice" before "alice@x.com", and a separate row "alice"
+    # then got this session's sign-in QR (SEC-56).
+    derived = {c.split("@", 1)[0].split("+", 1)[0].strip() for c in candidates if "@" in c}
+    exact = sorted(c for c in candidates if c not in derived) or sorted(candidates)
+    preferred = spoofed if spoofed else exact[0]
     storage_key = resolve_storage_key(storage_data, candidates, preferred)
     if not storage_key:
         return None, "user_not_found", "Could not identify the signed-in account."
@@ -92,16 +241,14 @@ def _client_ip(request) -> str:
         hops = [h.strip() for h in forwarded.split(",") if h.strip()]
         for hop in reversed(hops):
             if not _ip_is_trusted_proxy(hop):
-                return hop
-        return remote or "unknown"
-    if remote:
-        return remote
-    return "unknown"
+                return limiter_address(hop)
+        return limiter_address(remote)
+    return limiter_address(remote)
 
 
 def _rate_key(client_ip: str, username: str, *, norm_username: Callable[[str], str]) -> str:
-    ip = client_ip or "unknown"
-    user = norm_username(username) if username else ""
+    ip = limiter_address(client_ip)
+    user = _limiter_name(norm_username(username)) if username else ""
     return f"{ip}:{user}" if user else f"{ip}:*"
 
 
@@ -146,7 +293,11 @@ def record_forge_token_failure(
     entry["failures"] = failures
     if len(failures) >= FORGE_TOKEN_MAX_FAILURES:
         entry["locked_until"] = current + FORGE_TOKEN_LOCKOUT_SEC
+    bucket.pop(key, None)
     bucket[key] = entry
+    # Only a successful sign-in ever removed an entry, so a name that never
+    # signed in stayed for good (SEC-62).
+    _trim_limiter(bucket, current, _failure_entry_live)
 
 
 def clear_forge_token_failures(
@@ -206,10 +357,11 @@ def record_identity_probe(
     """
     current = now if now is not None else time.time()
     bucket = _probe_bucket(hass_data)
-    ip = client_ip or "unknown"
+    ip = limiter_address(client_ip)
     entry = bucket.get(ip)
     if not isinstance(entry, dict):
         entry = {"usernames": {}, "locked_until": 0.0}
+    _trim_limiter(bucket, current, _probe_entry_live)
 
     locked_until = float(entry.get("locked_until") or 0)
     if locked_until > current:
@@ -225,7 +377,7 @@ def record_identity_probe(
         for name, ts in seen.items()
         if current - float(ts) <= IDENTITY_PROBE_WINDOW_SEC
     }
-    user = norm_username(username) if username else ""
+    user = _limiter_name(norm_username(username)) if username else ""
     if user:
         seen[user] = current
     entry["usernames"] = seen
@@ -242,4 +394,4 @@ def record_identity_probe(
 
 def clear_identity_probes(hass_data: dict, *, client_ip: str) -> None:
     """Forget an IP's probe history, e.g. after it authenticates successfully."""
-    _probe_bucket(hass_data).pop(client_ip or "unknown", None)
+    _probe_bucket(hass_data).pop(limiter_address(client_ip), None)

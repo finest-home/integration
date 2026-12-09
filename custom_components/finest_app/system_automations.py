@@ -35,6 +35,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
+import re
 import secrets
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -904,8 +905,8 @@ _DOORBELL_SCHEMA: tuple[SettingField, ...] = (
         label="Camera",
         domain="camera",
         help=(
-            "Pick the low-resolution channel if the doorbell offers one. It is "
-            "the difference between a one-second snapshot and a six-second one."
+            "Pick the low-resolution channel if the doorbell offers one. Its "
+            "snapshot takes one second instead of six."
         ),
     ),
     SettingField(
@@ -988,10 +989,10 @@ _DOORBELL_SCHEMA: tuple[SettingField, ...] = (
         audience=AUDIENCE_HOUSEHOLD,
         enabled_by="settings.auto_unlock_enabled",
         help=(
-            "The door opening with nobody asked is the one worth a note "
-            "afterwards. A ring that waits for an answer always reaches you "
-            "(there would be nothing to answer otherwise), and anyone who would "
-            "rather not hear it can mute it for themselves."
+            "Sends a note after the door opens without asking anyone. A ring "
+            "that waits for an answer always reaches you, since otherwise there "
+            "would be nothing to answer. Anyone who would rather not hear it "
+            "can mute it for themselves."
         ),
     ),
     SettingField(
@@ -1074,7 +1075,7 @@ _DOORBELL_SCHEMA: tuple[SettingField, ...] = (
         unit="s",
         advanced=True,
         group="advanced",
-        help="A slow camera means a push without a picture, never a late push.",
+        help="If the camera takes longer, the push goes out on time without a picture.",
     ),
     SettingField(
         key="settings.door_open_timeout_seconds",
@@ -1242,8 +1243,8 @@ _ALARM_SCHEMA = (
         audience=AUDIENCE_INSTALLER,
         help=(
             "Camera to photograph the moment the alarm trips; the picture "
-            "rides inside the notification. Leave empty for a home without "
-            "one. The alert simply goes out without a picture."
+            "is attached to the notification. Leave empty for a home without "
+            "one, and the alert goes out without a picture."
         ),
     ),
 )
@@ -1472,8 +1473,8 @@ AUTO_AWAY_DEF = SystemAutomationDef(
     version=PRESENCE_VERSION,
     title="Auto-Arm When Empty",
     description=(
-        "Arms Away once everyone has been gone for the grace period. "
-        "Never bypasses an open sensor. It tells the household instead."
+        "Arms Away once everyone has been gone for the grace period. If a "
+        "sensor is open, it tells the household instead of bypassing it."
     ),
     icon="mdi:shield-lock",
     supports_multiple=False,
@@ -1715,10 +1716,9 @@ ARRIVAL_DEF = SystemAutomationDef(
     version=PRESENCE_VERSION,
     title="Auto-Disarm On Arrival",
     description=(
-        "Disarms the moment a resident arrives home. Off by default and "
-        "loud about why: anyone carrying a resident's phone walks into a "
-        "disarmed house. Turning it on trades the wall-panel model for "
-        "convenience."
+        "Disarms the moment a resident arrives home. It is off by default "
+        "because anyone carrying a resident's phone walks into a disarmed "
+        "house. Turning it on trades the wall-panel model for convenience."
     ),
     icon="mdi:shield-off",
     supports_multiple=False,
@@ -1739,7 +1739,11 @@ ARRIVAL_DEF = SystemAutomationDef(
 # occupancy sensor presence_engine already maintains.
 
 #: Raise on any change to :func:`compile_main_door_blink_automation`'s output.
-MAIN_DOOR_BLINK_VERSION = 2
+MAIN_DOOR_BLINK_VERSION = 3
+
+#: The run variable holding each light's state from before the blink.
+_BLINK_BEFORE_VAR = "finest_blink_before"
+_LIGHT_ENTITY_ID_RE = re.compile(r"^light\.[a-z0-9_]+$")
 
 _MAIN_DOOR_BLINK_SCHEMA: tuple[SettingField, ...] = (
     SettingField(
@@ -1766,9 +1770,9 @@ _MAIN_DOOR_BLINK_SCHEMA: tuple[SettingField, ...] = (
         domain="light",
         audience=AUDIENCE_INSTALLER,
         help=(
-            "Each is put back exactly as it was -- on stays on, off stays off, "
-            "a dimmed lamp keeps its level. Pick the rooms people are usually "
-            "in, not the hall by the door."
+            "Each is put back exactly as it was: on stays on, off stays off, "
+            "and a dimmed lamp keeps its level. Pick the rooms people are "
+            "usually in, not the hall by the door."
         ),
     ),
     SettingField(
@@ -1801,7 +1805,8 @@ def parse_main_door_blink_instance(raw: dict[str, Any]) -> Any:
         if isinstance(chosen, (list, tuple))
         else []
     )
-    wrong = [e for e in chosen if e and not e.startswith("light.")]
+    # The whole id, not its prefix: each one is written into a template.
+    wrong = [e for e in chosen if e and not _LIGHT_ENTITY_ID_RE.match(e)]
     if wrong:
         raise ValueError(f"Only lights can blink: {', '.join(wrong)}")
     if not [e for e in chosen if e]:
@@ -1810,14 +1815,74 @@ def parse_main_door_blink_instance(raw: dict[str, Any]) -> Any:
 
 
 def compile_main_door_blink_automation(hass, instance) -> dict[str, Any]:
-    """Snapshot, blink N times, restore. Nothing in it needs a runtime.
+    """Remember, blink N times, restore. Nothing in it needs a runtime.
 
     ``light.toggle`` rather than on/off, so a lamp that was on still blinks
-    (off-on) instead of being told to turn on twice. The snapshot scene is
-    what makes toggling safe: whatever the mixed state was, ``scene.turn_on``
-    puts it back, brightness and colour included.
+    (off-on) instead of being told to turn on twice. What makes toggling safe
+    is the restore: each light goes back on (at its brightness) or off, as it
+    was when the door opened.
+
+    The "before" lives in a variable of this run, and the restore names only
+    the chosen lights. It used to be a scene, ``scene.create`` then
+    ``scene.turn_on``: any signed-in member may call ``scene.create`` (Home
+    Assistant checks nothing for it, SEC-20), it replaces a scene of the same
+    id, and this automation then applied the replacement with no user, so
+    whoever swapped the scene during the blink set any state on any device,
+    an unlocked door included (SEC-58).
     """
-    lights = list(instance.light_entity_ids)
+    lights = [e for e in instance.light_entity_ids if _LIGHT_ENTITY_ID_RE.match(str(e))]
+    before = {
+        light: {
+            "state": "{{ states('%s') }}" % light,
+            "brightness": "{{ state_attr('%s', 'brightness') }}" % light,
+        }
+        for light in lights
+    }
+
+    def _was(light: str, test: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "condition": "template",
+                "value_template": "{{ %s['%s'].%s }}" % (_BLINK_BEFORE_VAR, light, test),
+            }
+        ]
+
+    restore = [
+        {
+            "choose": [
+                {
+                    "conditions": _was(light, "state == 'on' and %s['%s'].brightness is number"
+                                       % (_BLINK_BEFORE_VAR, light)),
+                    "sequence": [
+                        {
+                            "action": "light.turn_on",
+                            "target": {"entity_id": light},
+                            "data": {
+                                "brightness": "{{ %s['%s'].brightness | int }}"
+                                % (_BLINK_BEFORE_VAR, light)
+                            },
+                        }
+                    ],
+                },
+                {
+                    "conditions": _was(light, "state == 'on'"),
+                    "sequence": [
+                        {"action": "light.turn_on", "target": {"entity_id": light}}
+                    ],
+                },
+                {
+                    "conditions": _was(light, "state == 'off'"),
+                    "sequence": [
+                        {"action": "light.turn_off", "target": {"entity_id": light}}
+                    ],
+                },
+            ],
+            # A light that was unavailable matches nothing and is left alone;
+            # one that fails must not strand the others inverted.
+            "continue_on_error": True,
+        }
+        for light in lights
+    ]
     toggle = {"action": "light.toggle", "target": {"entity_id": lights}}
     half_blink = {"delay": {"milliseconds": mdb.HALF_BLINK_MS}}
     return {
@@ -1853,11 +1918,7 @@ def compile_main_door_blink_automation(hass, instance) -> dict[str, Any]:
         "actions": [
             {
                 "alias": "Remember how the lights were",
-                "action": "scene.create",
-                "data": {
-                    "scene_id": instance.snapshot_scene_id,
-                    "snapshot_entities": lights,
-                },
+                "variables": {_BLINK_BEFORE_VAR: before},
             },
             {
                 "alias": "Blink",
@@ -1868,11 +1929,7 @@ def compile_main_door_blink_automation(hass, instance) -> dict[str, Any]:
             },
             {
                 "alias": "Put the lights back",
-                "action": "scene.turn_on",
-                "target": {"entity_id": instance.snapshot_scene_entity_id},
-                # No scene exists if every light was unavailable at snapshot
-                # time; the run is already harmless then and must not error.
-                "continue_on_error": True,
+                "parallel": restore,
             },
         ],
     }

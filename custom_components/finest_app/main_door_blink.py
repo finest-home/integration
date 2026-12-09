@@ -100,14 +100,3 @@ class MainDoorBlinkInstance:
     def automation_entity_id(self) -> str:
         return f"automation.{self.automation_id}"
 
-    @property
-    def snapshot_scene_id(self) -> str:
-        """The scene ``scene.create`` writes before blinking and ``scene.turn_on``
-        restores after. Per instance, so two doors blinking the same lamp cannot
-        restore each other's "before". ``scene.create`` validates this with
-        ``cv.slug``, which ``normalize_slug`` output satisfies."""
-        return f"finest_main_door_blink_{self.slug}_before"
-
-    @property
-    def snapshot_scene_entity_id(self) -> str:
-        return f"scene.{self.snapshot_scene_id}"

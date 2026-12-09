@@ -20,8 +20,19 @@ get a push.
 Counted per calling user (the service call's context), so one member cannot
 lock the household out of disarming; calls with no code never reach the guard
 (FIX-REVIEW-2-INTEGRATION-6). Finest's own PIN-free paths (``skip_code``) are
-not affected. Counts live in memory: a Home Assistant restart clears them, and
-only an administrator can restart Home Assistant.
+not affected.
+
+Each lockout is longer than the one before (SEC-69): ten minutes, an hour,
+then a day, per person and panel. A flat ten minutes was five guesses every
+ten minutes for ever, about 720 a day, which walks a four-digit PIN in two
+weeks; now it is fifteen on the first day and five a day after that. Entering
+the right code, or a week without a lockout, starts the person again at ten
+minutes. Lockouts and how many a person has had are saved, so a restart or a
+power cut does not hand the guesses back; the wrong codes short of a lockout
+(at most four) are not.
+
+There is no cap for a panel across callers: it would let one member lock the
+whole household out of PIN entry, which is what counting per caller avoids.
 """
 
 from __future__ import annotations
@@ -45,7 +56,15 @@ GUARD_KEY = "finest_app_alarm_code_guard"
 
 MAX_FAILURES = 5
 WINDOW_SECONDS = 10 * 60
-LOCKOUT_SECONDS = 10 * 60
+#: How long each lockout in a row lasts; the last one repeats.
+LOCKOUT_STEPS = (10 * 60, 60 * 60, 24 * 60 * 60)
+#: The first lockout's length (what the push and the log name by default).
+LOCKOUT_SECONDS = LOCKOUT_STEPS[0]
+#: A person with no lockout for this long starts again at the first step.
+STRIKE_MEMORY_SECONDS = 7 * 24 * 60 * 60
+
+STORAGE_KEY = "finest/alarm_code_guard"
+STORAGE_VERSION = 1
 
 
 def _key(entity_id: Any, user_id: Any) -> tuple[str, str]:
@@ -62,9 +81,83 @@ class CodeGuard:
     ) -> None:
         self._clock = clock
         self._on_lockout = on_lockout
+        #: Called when what :meth:`snapshot` returns has changed.
+        self.on_change: Callable[[], None] | None = None
         self._failures: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._in_flight: dict[tuple[str, str], int] = defaultdict(int)
         self._locked_until: dict[tuple[str, str], float] = {}
+        #: Lockouts in a row, and when the last one began.
+        self._strikes: dict[tuple[str, str], int] = {}
+        self._last_lockout: dict[tuple[str, str], float] = {}
+        self._last_duration: dict[tuple[str, str], int] = {}
+
+    def _changed(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
+
+    def _live_strikes(self, key: tuple[str, str]) -> int:
+        last = self._last_lockout.get(key)
+        if last is None or self._clock() - last > STRIKE_MEMORY_SECONDS:
+            self._strikes.pop(key, None)
+            self._last_lockout.pop(key, None)
+            return 0
+        return self._strikes.get(key, 0)
+
+    def lockout_seconds(self, entity_id: str, user_id: str | None = None) -> int:
+        """How long the lockout this person is under, or last had, lasts."""
+        return self._last_duration.get(_key(entity_id, user_id), LOCKOUT_SECONDS)
+
+    def snapshot(self, wall_now: float | None = None) -> dict[str, Any]:
+        """What survives a restart, in wall-clock time."""
+        wall = time.time() if wall_now is None else wall_now
+        now = self._clock()
+        rows = []
+        for key in set(self._locked_until) | set(self._strikes):
+            strikes = self._live_strikes(key)
+            until = self._locked_until.get(key, 0.0)
+            if strikes <= 0 and until <= now:
+                continue
+            rows.append(
+                {
+                    "entity_id": key[0],
+                    "user_id": key[1],
+                    "strikes": strikes,
+                    "locked_until": wall + (until - now) if until > now else 0.0,
+                    "last_lockout": wall - (now - self._last_lockout.get(key, now)),
+                    "duration": self._last_duration.get(key, LOCKOUT_SECONDS),
+                }
+            )
+        return {"lockouts": rows}
+
+    def restore(self, data: Any, wall_now: float | None = None) -> None:
+        """Take up what :meth:`snapshot` saved. Never shorter than what this
+        guard already holds; never longer than the longest step, whatever the
+        clock did while the home was off."""
+        rows = data.get("lockouts") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            return
+        wall = time.time() if wall_now is None else wall_now
+        now = self._clock()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                key = _key(row.get("entity_id"), row.get("user_id"))
+                strikes = max(0, min(int(row.get("strikes") or 0), 1000))
+                last_ago = max(0.0, wall - float(row.get("last_lockout") or 0))
+                remaining = float(row.get("locked_until") or 0) - wall
+                duration = int(row.get("duration") or LOCKOUT_SECONDS)
+            except (TypeError, ValueError):
+                continue
+            if not key[0]:
+                continue
+            if strikes and last_ago <= STRIKE_MEMORY_SECONDS:
+                self._strikes[key] = max(strikes, self._strikes.get(key, 0))
+                self._last_lockout[key] = now - last_ago
+                self._last_duration[key] = max(LOCKOUT_STEPS[0], min(duration, LOCKOUT_STEPS[-1]))
+            if remaining > 0:
+                until = now + min(remaining, LOCKOUT_STEPS[-1])
+                self._locked_until[key] = max(until, self._locked_until.get(key, 0.0))
 
     def locked(self, entity_id: str, user_id: str | None = None) -> bool:
         key = _key(entity_id, user_id)
@@ -98,25 +191,49 @@ class CodeGuard:
         key = _key(entity_id, user_id)
         self._in_flight[key] = max(0, self._in_flight[key] - 1)
         if user_found:
+            # They know the code: the next lockout, if any, is a first one.
+            if self._strikes.pop(key, None) is not None:
+                self._last_lockout.pop(key, None)
+                self._last_duration.pop(key, None)
+                self._changed()
             return
         window = self._recent_failures(key)
         window.append(self._clock())
         if len(window) < MAX_FAILURES:
             return
         window.clear()
-        self._locked_until[key] = self._clock() + LOCKOUT_SECONDS
+        strikes = self._live_strikes(key) + 1
+        duration = LOCKOUT_STEPS[min(strikes, len(LOCKOUT_STEPS)) - 1]
+        now = self._clock()
+        self._strikes[key] = strikes
+        self._last_lockout[key] = now
+        self._last_duration[key] = duration
+        self._locked_until[key] = now + duration
         _LOGGER.warning(
             "Finest alarm: %d wrong PINs on %s; PIN entry is locked for that "
-            "person for %d minutes",
+            "person for %s",
             MAX_FAILURES,
             key[0],
-            LOCKOUT_SECONDS // 60,
+            _duration_text(duration),
         )
+        self._changed()
         if self._on_lockout is not None:
             self._on_lockout(*key)
 
 
-async def lockout_message(hass, entity_id: str, user_id: str = "") -> str:
+def _duration_text(seconds: int) -> str:
+    if seconds >= 24 * 3600:
+        days = seconds // (24 * 3600)
+        return "a day" if days == 1 else f"{days} days"
+    if seconds >= 3600:
+        hours = seconds // 3600
+        return "an hour" if hours == 1 else f"{hours} hours"
+    return f"{max(1, seconds // 60)} minutes"
+
+
+async def lockout_message(
+    hass, entity_id: str, user_id: str = "", *, seconds: int | None = None
+) -> str:
     state = hass.states.get(entity_id) if entity_id else None
     panel = ""
     if state is not None:
@@ -130,15 +247,20 @@ async def lockout_message(hass, entity_id: str, user_id: str = "") -> str:
             who = ""
     where = f" on {panel}" if panel else ""
     by = f" by {who}" if who else ""
-    minutes = LOCKOUT_SECONDS // 60
+    how_long = _duration_text(LOCKOUT_SECONDS if seconds is None else int(seconds))
     return (
         f"A wrong alarm PIN was entered {MAX_FAILURES} times{where}{by}. "
-        f"Their PIN entry is locked for {minutes} minutes."
+        f"Their PIN entry is locked for {how_long}."
     )
 
 
 async def async_notify_owners(
-    hass, entity_id: str, user_id: str = "", *, send: Callable[..., Any] | None = None
+    hass,
+    entity_id: str,
+    user_id: str = "",
+    *,
+    send: Callable[..., Any] | None = None,
+    seconds: int | None = None,
 ) -> int:
     """Push the lockout to every ready device of an owner or co-owner;
     returns how many took it."""
@@ -158,7 +280,7 @@ async def async_notify_owners(
         tokens = hass.data.get(DOMAIN, {}).get("push_tokens") or {}
         if not owners or not isinstance(tokens, dict):
             return 0
-        message = await lockout_message(hass, entity_id, user_id)
+        message = await lockout_message(hass, entity_id, user_id, seconds=seconds)
         sent = 0
         for device in list(tokens.values()):
             if not isinstance(device, dict) or device.get("logged_out"):
@@ -188,14 +310,56 @@ def async_setup(hass, guard: CodeGuard | None = None) -> Callable[[], None]:
 
     @callback
     def _on_lockout(entity_id: str, user_id: str) -> None:
-        hass.async_create_task(async_notify_owners(hass, entity_id, user_id))
+        current = hass.data.get(GUARD_KEY)
+        seconds = (
+            current.lockout_seconds(entity_id, user_id)
+            if isinstance(current, CodeGuard)
+            else None
+        )
+        hass.async_create_task(
+            async_notify_owners(hass, entity_id, user_id, seconds=seconds)
+        )
 
     guard = guard or CodeGuard(on_lockout=_on_lockout)
     hass.data[GUARD_KEY] = guard
+    _async_keep(hass, guard)
 
     @callback
     def _undo() -> None:
         if hass.data.get(GUARD_KEY) is guard:
             hass.data.pop(GUARD_KEY, None)
+        guard.on_change = None
 
     return _undo
+
+
+def _async_keep(hass, guard: CodeGuard) -> None:
+    """Load the saved lockouts into ``guard`` and save them when they change.
+
+    Without storage (a test's bare hass) the guard works as before, in memory.
+    """
+    try:
+        from homeassistant.helpers.storage import Store  # noqa: PLC0415
+
+        store = Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True)
+    except Exception:  # noqa: BLE001 - the guard still counts, it just forgets on restart
+        _LOGGER.debug("Finest alarm: wrong-PIN lockouts are kept in memory only", exc_info=True)
+        return
+
+    async def _load() -> None:
+        try:
+            guard.restore(await store.async_load())
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Finest alarm: could not read the saved wrong-PIN lockouts")
+
+    async def _save() -> None:
+        try:
+            await store.async_save(guard.snapshot())
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Finest alarm: could not save the wrong-PIN lockouts")
+
+    def _changed() -> None:
+        hass.async_create_task(_save())
+
+    guard.on_change = _changed
+    hass.async_create_task(_load())

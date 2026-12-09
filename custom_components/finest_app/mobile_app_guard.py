@@ -14,15 +14,48 @@ registering user and checks nothing more for most of them:
   act as the registering user even after that user is switched off (Home
   Assistant's permission check reads group policies, never ``is_active``).
 
-So a registration whose user is not an active Home Assistant administrator may
-use only the commands the Finest app sends (location, sensors, its own
-registration) plus the read-only ones the Home Assistant app needs to stay
-registered. A switched-off user's registration may use none. A Finest app
-registration (``app_name`` "Finest") gets only the four commands the app sends,
-whoever it belongs to: the webhook cannot tell who is calling, and an
-administrator's id in the wrong hands would otherwise give ``call_service``
-(FIX-REVIEW-2-INTEGRATION-1). Other apps' administrator registrations keep
-everything, so an own-home owner's Home Assistant app works as before.
+What each registration may run (:func:`async_command_allowed`):
+
+- A switched-off or unknown user's registration: nothing.
+- A Finest app registration (``app_name`` "Finest"): only the four commands
+  the app sends, whoever it belongs to. The webhook cannot tell who is
+  calling, and an administrator's id in the wrong hands would otherwise give
+  ``call_service`` (FIX-REVIEW-2-INTEGRATION-1).
+- Another app's registration (the Home Assistant Companion app) of an
+  administrator: everything.
+- Another app's registration of someone who signs in to Home Assistant
+  themselves (:func:`signs_in_to_home_assistant`: a refresh token from Home
+  Assistant's own login, which takes their password): what Home Assistant
+  gives it, cut only as for a user Finest does not manage below.
+  They already reach Home Assistant's whole WebSocket surface (every state,
+  every action) with that login, so the webhook cut protected nothing and
+  only broke their Companion app (zone events, actionable notifications,
+  widgets) and filled the log with refusals.
+- Another app's registration of a Finest resident or guest (paused ones
+  included) whose only way in is Finest (a passkey, and the random password
+  nobody is told): only the commands the Finest app sends plus the read-only
+  ones the Home Assistant app needs to stay registered. Such a registration
+  is made with the member's Finest token, by hand; the Finest app is meant to
+  be the only way in for them.
+- Another app's registration of a Home Assistant user Finest does not
+  manage, or of an owner or co-owner (``member_access.session_scope``
+  ``not_a_member`` / ``owner``): everything Home Assistant gives it, except
+  ``fire_event`` of an event type Finest or Home Assistant itself acts on
+  (:func:`event_type_restricted`). This is the same on a Finest installation
+  (appliance) and an own home: an installation used to cut every
+  non-administrator's registration as well, which protected nothing (a
+  ``call_service`` through the webhook is checked against the user's group
+  like one over the WebSocket, and every user reads every state anyway) and
+  refused a plain Home Assistant user's zone and launch events with a
+  warning each time. ``render_template`` and ``call_service`` through the
+  webhook are how Home Assistant works, and taking them away broke the Companion app's actionable notifications,
+  widgets and tag scans for users who never had anything to do with Finest. A forged ``finest_app_*``
+  or ``state_changed`` event still reaches Finest's own listeners, so those
+  stay refused, and so does a ``mobile_app_notification_action`` carrying an
+  ``ALARMO_*`` action (:func:`alarmo_push_action`): the vendored Alarmo has no
+  listener for it (``alarmo_dist/UPSTREAM.md``), but upstream Alarmo from
+  HACS disarms on it with the code skipped. Other notification actions go
+  through.
 
 The ids themselves are not readable by members any more: a Mobile App sensor's
 ``unique_id`` starts with its webhook id, and ``config/entity_registry/list``,
@@ -75,7 +108,120 @@ FINEST_APP_WEBHOOK_COMMANDS = frozenset(
 )
 FINEST_APP_NAME = "Finest"
 
+#: Event types a non-administrator's ``fire_event`` may not put on the bus on
+#: an own home: Home Assistant's own (``homeassistant.const`` ``EVENT_*`` and
+#: the auth user events; Finest listens to ``state_changed`` and
+#: ``homeassistant_started``), plus the prefixes and suffix below.
+RESTRICTED_EVENT_TYPES = frozenset(
+    {
+        "call_service",
+        "component_loaded",
+        "core_config_updated",
+        "labs_updated",
+        "logbook_entry",
+        "logging_changed",
+        "lovelace_updated",
+        "panels_updated",
+        "service_registered",
+        "service_removed",
+        "shopping_list_updated",
+        "state_changed",
+        "state_reported",
+        "themes_updated",
+        "user_added",
+        "user_removed",
+        "user_updated",
+    }
+)
+#: ``finest_app_*`` is every event Finest fires and listens to (doorbell,
+#: permissions, backups restored, ...).
+RESTRICTED_EVENT_PREFIXES = ("finest_app_", "homeassistant_", "recorder_")
+#: ``device_registry_updated``, ``entity_registry_updated``, ``area_…`` and the rest.
+RESTRICTED_EVENT_SUFFIXES = ("_registry_updated",)
+
 _GUARD_MARK = "_finest_member_guard"
+
+#: (registration, command) pairs already refused at warning level.
+_REFUSALS_LOGGED: set[tuple[Any, str]] = set()
+
+
+def event_type_restricted(event_type: Any) -> bool:
+    """True when a non-administrator's webhook may not fire this event type."""
+    name = str(event_type or "")
+    return (
+        name in RESTRICTED_EVENT_TYPES
+        or name.startswith(RESTRICTED_EVENT_PREFIXES)
+        or name.endswith(RESTRICTED_EVENT_SUFFIXES)
+    )
+
+
+#: Upstream Alarmo (HACS, or by hand) disarms with the code skipped, or
+#: force-arms over open sensors, on this event carrying an ``ALARMO_*`` action
+#: (``action``, or ``actionName`` from older iOS apps). The vendored copy has
+#: no such listener (``alarmo_dist/UPSTREAM.md``); an own home may run the
+#: upstream one.
+PUSH_ACTION_EVENT = "mobile_app_notification_action"
+ALARMO_ACTION_PREFIX = "ALARMO_"
+
+
+def alarmo_push_action(event_type: Any, event_data: Any) -> bool:
+    """True for an Alarmo actionable-notification answer."""
+    if str(event_type or "") != PUSH_ACTION_EVENT or not isinstance(event_data, dict):
+        return False
+    return any(
+        str(event_data.get(key) or "").strip().upper().startswith(ALARMO_ACTION_PREFIX)
+        for key in ("action", "actionName")
+    )
+
+
+async def _household_member(hass: Any, user: Any) -> bool:
+    """True for a Finest resident or guest (paused or not); False for a Home
+    Assistant user Finest does not manage, and for an owner or co-owner.
+    No answer is True: the strict cut."""
+    try:
+        from . import member_access  # noqa: PLC0415
+        from .ws_auth import _load_config_store  # noqa: PLC0415
+
+        data = await _load_config_store(hass)
+        scope = member_access.session_scope(hass, data, user)
+        return getattr(scope, "reason", "") not in ("not_a_member", "owner")
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _event_type(data: Any) -> str:
+    if isinstance(data, dict):
+        return str(data.get("event_type") or "")
+    return ""
+
+
+def _member_event_refused(data: Any) -> bool:
+    event_type = _event_type(data)
+    event_data = data.get("event_data") if isinstance(data, dict) else None
+    return event_type_restricted(event_type) or alarmo_push_action(event_type, event_data)
+
+
+def signs_in_to_home_assistant(user: Any) -> bool:
+    """True when ``user`` holds a refresh token from Home Assistant's own login
+    (the Companion app, a browser, the Finest app's "Home Assistant login"):
+    they know their password and reach all of Home Assistant without Finest.
+
+    Finest's passkey sign-in mints its tokens directly for
+    ``ws_auth.FINEST_SESSION_CLIENT_ID``, and a long-lived access token can be
+    made by any signed-in user (a passkey member included), so neither counts.
+    """
+    from .ws_auth import FINEST_SESSION_CLIENT_ID  # noqa: PLC0415
+
+    tokens = getattr(user, "refresh_tokens", None)
+    if not isinstance(tokens, dict):
+        return False
+    for token in tokens.values():
+        if getattr(token, "token_type", None) != "normal":
+            continue
+        client_id = getattr(token, "client_id", None)
+        if client_id and client_id != FINEST_SESSION_CLIENT_ID:
+            return True
+    return False
 
 
 async def _registration_user(hass: Any, config_entry: Any) -> Any:
@@ -88,8 +234,11 @@ async def _registration_user(hass: Any, config_entry: Any) -> Any:
         return None
 
 
-async def async_command_allowed(hass: Any, config_entry: Any, command: str) -> bool:
-    """True when this registration may run ``command`` through its webhook."""
+async def async_command_allowed(
+    hass: Any, config_entry: Any, command: str, payload: Any = None
+) -> bool:
+    """True when this registration may run ``command`` with ``payload`` (the
+    decrypted command data) through its webhook. See the module docstring."""
     user = await _registration_user(hass, config_entry)
     if user is None or not getattr(user, "is_active", False):
         return False
@@ -98,7 +247,11 @@ async def async_command_allowed(hass: Any, config_entry: Any, command: str) -> b
         return command in FINEST_APP_WEBHOOK_COMMANDS
     if getattr(user, "is_admin", False) is True:
         return True
-    return command in MEMBER_WEBHOOK_COMMANDS
+    if not signs_in_to_home_assistant(user) and await _household_member(hass, user):
+        return command in MEMBER_WEBHOOK_COMMANDS
+    if command == "fire_event":
+        return not _member_event_refused(payload)
+    return True
 
 
 def _refusal() -> Any:
@@ -120,11 +273,20 @@ def _refusal() -> Any:
 
 def _guard(command: str, handler: Any) -> Any:
     async def guarded(hass: Any, config_entry: Any, data: Any) -> Any:
-        if not await async_command_allowed(hass, config_entry, command):
-            _LOGGER.warning(
-                "Refused Mobile App webhook %s from %s: not available to this user",
+        if not await async_command_allowed(hass, config_entry, command, data):
+            event_type = _event_type(data) if command == "fire_event" else ""
+            device = (getattr(config_entry, "data", None) or {}).get("device_name")
+            # A phone repeats the same refused command all day (zone events,
+            # app launches): said once per phone and command, then quietly.
+            key = (getattr(config_entry, "entry_id", None) or device, command)
+            level = logging.DEBUG if key in _REFUSALS_LOGGED else logging.WARNING
+            _REFUSALS_LOGGED.add(key)
+            _LOGGER.log(
+                level,
+                "Refused Mobile App webhook %s%s from %s: not available to this user",
                 command,
-                (getattr(config_entry, "data", None) or {}).get("device_name"),
+                f" ({event_type})" if event_type else "",
+                device,
             )
             return _refusal()
         return await handler(hass, config_entry, data)

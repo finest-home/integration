@@ -150,6 +150,13 @@ async def async_scope(hass) -> str:
     return str((await _data(hass))["scope"])
 
 
+#: What one account may enrol (SEC-63).
+MAX_DEVICE_ID_CHARS = 128
+MAX_DEVICES_PER_USER = 24
+MAX_FINGERPRINTS = 32
+MAX_FINGERPRINT_CHARS = 128
+
+
 async def async_register(
     hass,
     *,
@@ -169,11 +176,16 @@ async def async_register(
     device_id = str(device_id or "").strip()
     if not user_id or not device_id:
         raise ValueError("The account or device is missing.")
+    if len(device_id) > MAX_DEVICE_ID_CHARS:
+        raise ValueError("The device id is too long.")
     data = await _data(hass)
     devices: dict[str, Any] = data["devices"]
     record_key = f"{user_id}:{device_id}"
     current = devices.get(record_key)
-    held = {str(f or "").strip().lower() for f in (fingerprints or [])}
+    held = {
+        str(f or "").strip().lower()[:MAX_FINGERPRINT_CHARS]
+        for f in (fingerprints or [])[:MAX_FINGERPRINTS]
+    }
 
     if isinstance(current, dict) and current.get("key_hash") in held:
         if current.get("refresh_token_id") != refresh_token_id:
@@ -183,6 +195,16 @@ async def async_register(
             await _store(hass).async_save(data)
         return {"scope": data["scope"], "key": None}
 
+    if not isinstance(current, dict):
+        # A record per made-up device id, for as long as the caller's login
+        # lived (SEC-63): the account's oldest make room.
+        own = sorted(
+            (float(rec.get("created_at") or 0), k)
+            for k, rec in devices.items()
+            if isinstance(rec, dict) and str(rec.get("user_id") or "") == user_id
+        )
+        for _created, old_key in own[: max(0, len(own) - (MAX_DEVICES_PER_USER - 1))]:
+            devices.pop(old_key, None)
     key = secrets.token_urlsafe(32)
     devices[record_key] = {
         "user_id": user_id,
@@ -195,9 +217,14 @@ async def async_register(
     return {"scope": data["scope"], "key": key}
 
 
-async def async_forget_device(hass, device_id: str) -> bool:
-    """Retire every key this phone holds here. Called when it signs out."""
+async def async_forget_device(hass, device_id: str, *, user_id: str = "") -> bool:
+    """Retire the keys this phone holds here. Called when it signs out.
+
+    With ``user_id``, only that account's key for the phone: the install id
+    alone is the caller's to choose.
+    """
     device_id = str(device_id or "").strip()
+    user_id = str(user_id or "").strip()
     if not device_id:
         return False
     data = await _data(hass)
@@ -205,7 +232,9 @@ async def async_forget_device(hass, device_id: str) -> bool:
     gone = [
         k
         for k, rec in devices.items()
-        if isinstance(rec, dict) and rec.get("device_id") == device_id
+        if isinstance(rec, dict)
+        and rec.get("device_id") == device_id
+        and (not user_id or str(rec.get("user_id") or "") == user_id)
     ]
     for k in gone:
         del devices[k]

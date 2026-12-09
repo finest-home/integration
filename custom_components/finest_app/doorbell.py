@@ -374,6 +374,10 @@ class DoorbellState:
     #: everything showing an arm can say "until someone rings" instead of
     #: printing a time nobody chose.
     pre_armed_until_used: bool = False
+    #: The Home Assistant user who armed it, or "" when nobody did (the
+    #: schedule, an arm from before this was recorded). A ring honours the arm
+    #: only while that person may still open this door (SEC-61).
+    pre_armed_by_user_id: str = ""
     #: Newest first, capped at :data:`MAX_RING_HISTORY`. Newest first because
     #: every reader wants the last ring and none of them page backwards.
     recent_rings: list[RingRecord] = field(default_factory=list)
@@ -387,6 +391,7 @@ class DoorbellState:
                 self.pre_armed_until.isoformat() if self.pre_armed_until else None
             ),
             "pre_armed_until_used": self.pre_armed_until_used,
+            "pre_armed_by_user_id": self.pre_armed_by_user_id,
             "recent_rings": [record.as_dict() for record in self.recent_rings],
         }
 
@@ -423,6 +428,7 @@ class DoorbellState:
             unlocks_by_date=counts,
             pre_armed_until=armed,
             pre_armed_until_used=bool(data.get("pre_armed_until_used")),
+            pre_armed_by_user_id=str(data.get("pre_armed_by_user_id") or ""),
             recent_rings=rings[:MAX_RING_HISTORY],
         )
 
@@ -557,8 +563,13 @@ class DoorbellPolicy:
         seconds: int | None = None,
         *,
         until_used: bool = False,
+        armed_by_user_id: str = "",
     ) -> datetime | None:
         """Arm "let the next visitor in", returning when it lapses.
+
+        ``armed_by_user_id`` is who asked. The door opens for a stranger on
+        that person's say-so, so the say-so ends when their access to the door
+        does (``doorbell_runtime`` asks at the ring).
 
         ``seconds`` is what somebody asked for; the configured TTL is the
         default for anything that cannot ask — the switch entity, an
@@ -569,6 +580,7 @@ class DoorbellPolicy:
         in whenever they come. Only a person can ask for it, by choosing it in
         the app — nothing that arms without asking reaches this.
         """
+        self.state.pre_armed_by_user_id = str(armed_by_user_id or "")
         if until_used:
             self.state.pre_armed_until = None
             self.state.pre_armed_until_used = True
@@ -583,6 +595,7 @@ class DoorbellPolicy:
     def disarm(self) -> None:
         self.state.pre_armed_until = None
         self.state.pre_armed_until_used = False
+        self.state.pre_armed_by_user_id = ""
 
 
 # --- Notification copy -------------------------------------------------------
