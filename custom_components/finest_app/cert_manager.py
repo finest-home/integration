@@ -44,6 +44,11 @@ USER_AGENT = "finest-integration-cert-manager"
 #: present() can wait up to 90 s on the server for propagation.
 BROKER_TIMEOUT_S = 150
 
+#: Sent (Home Assistant dispatcher) after the e-/i-/t- certificate was
+#: renewed, so Finest Remote on an installation loads it at once
+#: (remote_tunnel/manager.py).
+SIGNAL_CERTIFICATE_RENEWED = "finest_app_certificate_renewed"
+
 STATE_DIRNAME = "finest_acme"
 ACCOUNT_KEY_FILE = "account_key.pem"
 REGISTRATION_FILE = "registration.json"
@@ -439,6 +444,12 @@ async def async_maybe_renew(hass, *, acme_path: str, backend_url: str, home_toke
     if error is None:
         new_pem = await hass.async_add_executor_job(cert_path.read_bytes)
         days = days_remaining(new_pem, datetime.now(timezone.utc))
+        try:
+            from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+            async_dispatcher_send(hass, SIGNAL_CERTIFICATE_RENEWED)
+        except Exception:  # noqa: BLE001 - tests without HA; the 12-hour check catches up
+            _LOGGER.debug("Finest: could not announce the renewed certificate", exc_info=True)
     _sync_repair_issue(hass, days=days, error=error)
     return {"action": "renewed" if error is None else "failed", "reason": reason, "error": error}
 

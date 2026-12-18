@@ -86,8 +86,9 @@ def _is_loopback(host: str) -> bool:
 async def async_accepted_hosts(hass) -> set[str]:
     """Every address of this home the app may legitimately reach.
 
-    The nestfi names (installations), Home Assistant's internal and external
-    URLs, the Home Assistant Cloud remote addresses (its own and every custom
+    The nestfi names (installations), the Finest Remote name of an own home
+    that has one (``remote_tunnel.accepted_host``), Home Assistant's internal
+    and external URLs, the Home Assistant Cloud remote addresses (its own and every custom
     domain the remote certificate serves), this machine's network
     addresses and its ``.local`` names. Loopback is never one: nothing on the
     phone itself is this home. An own home reached under a name Home Assistant
@@ -104,6 +105,14 @@ async def async_accepted_hosts(hass) -> set[str]:
         hosts.update(normalize_host(h) for h in nestfi.proxy_domains_from_core(core))
     except Exception:  # noqa: BLE001
         _LOGGER.debug("passkey hosts: no nestfi names", exc_info=True)
+
+    try:
+        # Finest Remote: an own home's e- name, which ends TLS here.
+        from . import remote_tunnel  # noqa: PLC0415
+
+        hosts.add(normalize_host(remote_tunnel.accepted_host(hass)))
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("passkey hosts: no Finest Remote name", exc_info=True)
 
     config = getattr(hass, "config", None)
     for attr in ("internal_url", "external_url"):

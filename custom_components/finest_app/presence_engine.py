@@ -423,6 +423,22 @@ async def _wait_for_contact_closed(hass, entity_id: str, timeout: int) -> bool:
         unsub()
 
 
+async def _arm_and_report(hass, instance, mode: str) -> None:
+    """Arm, and say so when it did not take, at once or after the exit delay."""
+    from . import alarm_engine as falarm  # noqa: PLC0415
+
+    if not await falarm.async_arm(hass, mode):
+        await _notify_could_not_arm(hass, instance, mode)
+        return
+
+    async def _follow() -> None:
+        if await falarm.async_arming_failed(hass):
+            await _notify_could_not_arm(hass, instance, mode)
+
+    # Not awaited: the automation that called this would stay running.
+    hass.async_create_background_task(_follow(), "finest alarm arming check")
+
+
 async def async_handle_presence_event(
     hass, definition_id: str, instance, kind: str
 ) -> None:
@@ -447,9 +463,7 @@ async def async_handle_presence_event(
             return
         # No bypass, deliberately: arming over an open sensor leaves it
         # unguarded for the whole armed period. Failing loud beats that.
-        armed = await falarm.async_arm(hass, "armed_away")
-        if not armed:
-            await _notify_could_not_arm(hass, instance, "armed_away")
+        await _arm_and_report(hass, instance, "armed_away")
         return
 
     if definition_id == DEFINITION_DISARMED_AWAY:
@@ -478,9 +492,7 @@ async def async_handle_presence_event(
         if kind == "night":
             if _panel_state(hass) in ("armed_night", "arming"):
                 return
-            armed = await falarm.async_arm(hass, "armed_night")
-            if not armed:
-                await _notify_could_not_arm(hass, instance, "armed_night")
+            await _arm_and_report(hass, instance, "armed_night")
             return
         if kind == "morning":
             state = _panel_state(hass)

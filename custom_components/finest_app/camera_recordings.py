@@ -23,8 +23,10 @@ Access is exactly live access: a camera is included only when the user's Home
 Assistant permissions allow reading its entity. Protect set up with the public
 API key only (``api.is_public_only``) has no media and reports unsupported.
 
-The video views do not answer range requests, so the app downloads a clip
-before playing it; ``MAX_CLIP_MS`` keeps an export short enough to be quick.
+Home Assistant's video views do not answer range requests, so a clip from
+them is downloaded before it plays; ``stream`` asks for the same range through
+``camera_clip_stream`` instead, which plays as it downloads. ``MAX_CLIP_MS``
+keeps an export short enough to be quick.
 """
 
 from __future__ import annotations
@@ -212,6 +214,12 @@ def _clip_path(cam: ProtectCamera, start_ms: int, end_ms: int) -> str:
     )
 
 
+def _stream_clip_path(cam: ProtectCamera, start_ms: int, end_ms: int) -> str:
+    """The same range through ``camera_clip_stream``: index first, with byte
+    ranges, so the app plays it while it downloads."""
+    return f"/api/finest/camera_clip/{cam.nvr_id}/{cam.camera_id}/{start_ms}/{end_ms}"
+
+
 def _frame_path(cam: ProtectCamera, at_ms: int, width: int) -> str:
     return (
         f"/api/unifiprotect/snapshot/{cam.nvr_id}/{cam.camera_id}/"
@@ -391,7 +399,10 @@ async def _with_quiet_cameras(
         )
         if last is None or last < day_ago:
             continue
-        hit = cache.get(cam.camera_id)
+        # Per caller: the events carry links signed for one person's session,
+        # and the next one got to use them (INTF-17).
+        key = (cam.camera_id, getattr(connection, "refresh_token_id", None))
+        hit = cache.get(key)
         if hit is not None and time.monotonic() - hit[0] < QUIET_CACHE_SECONDS:
             extra.extend(hit[1])
             continue
@@ -406,7 +417,10 @@ async def _with_quiet_cameras(
             flagged=None,
             limit=OVERVIEW_PER_QUIET_CAMERA,
         )
-        cache[cam.camera_id] = (time.monotonic(), events)
+        stale = time.monotonic() - QUIET_CACHE_SECONDS
+        for old in [k for k, (at, _events) in cache.items() if at < stale]:
+            cache.pop(old, None)
+        cache[key] = (time.monotonic(), events)
         extra.extend(events)
     if not extra:
         return recent
@@ -598,6 +612,8 @@ async def ws_camera_recordings(hass, connection, msg):
         vol.Optional("end_ms"): vol.Coerce(int),
         vol.Optional("frames_ms"): vol.All([vol.Coerce(int)], vol.Length(max=model.MAX_FRAMES)),
         vol.Optional("width", default=640): vol.All(vol.Coerce(int), vol.Range(min=64, max=1920)),
+        # A clip through camera_clip_stream (capability camera_clip_stream).
+        vol.Optional("stream"): bool,
     }
 )
 @websocket_api.async_response
@@ -612,11 +628,14 @@ async def ws_camera_media_url(hass, connection, msg):
             return
         end = msg.get("end_ms") or _now_ms()
         start_ms, end_ms = model.clamp_clip(msg["start_ms"], min(end, _now_ms()))
+        stream = bool(msg.get("stream"))
+        path = (_stream_clip_path if stream else _clip_path)(cam, start_ms, end_ms)
         connection.send_result(
             msg["id"],
             {
                 "supported": True,
-                "path": _sign(hass, connection, _clip_path(cam, start_ms, end_ms)),
+                "path": _sign(hass, connection, path),
+                "stream": stream,
                 "start_ms": start_ms,
                 "end_ms": end_ms,
                 "expires_in": int(SIGN_TTL.total_seconds()),

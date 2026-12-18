@@ -65,6 +65,7 @@ AREA_INSTALLER = "installer"
 CHANGE_CORE_URLS = "core_urls"
 CHANGE_HTTP_PROXY = "http_proxy"
 CHANGE_LOCATION_NAME = "location_name"
+CHANGE_FINEST_REMOTE_URL = "finest_remote_url"
 
 CALENDAR_DEFAULT_MESSAGE = (
     "Finest no longer shows the family calendar in Home Assistant unless you "
@@ -159,6 +160,11 @@ def changes(hass) -> dict[str, Any]:
 async def async_record_change(hass, key: str, record: dict[str, Any]) -> None:
     _state(hass)["changes"][key] = {**record, "at": time.time()}
     await _save(hass)
+
+
+async def async_forget_change(hass, key: str) -> None:
+    if _state(hass)["changes"].pop(key, None) is not None:
+        await _save(hass)
 
 
 # --- announcing ---------------------------------------------------------------
@@ -410,7 +416,7 @@ def _file_items_sync(config_dir: str) -> list[dict[str, Any]]:
             {
                 "label": fwebrtc.HA_WEBRTC_PACKAGE_PATH,
                 "detail": "The camera relay Home Assistant hands to the app",
-                "why": "Holds the camera relay you chose under Connection › Camera relay.",
+                "why": "Holds the camera relay you chose under Remote › Camera relay.",
                 "undo": "Choose No relay (Finest empties it), or delete the file. Removing Finest deletes it.",
             }
         )
@@ -498,7 +504,7 @@ async def _own_home_addon_items(hass) -> list[dict[str, Any]]:
             "label": "Camera relay (Coturn)",
             "detail": f"{row.get('slug') or 'coturn'} · {'running' if row.get('running') else 'stopped'}",
             "why": "You chose Relay on this Home Assistant: it relays camera video when a direct connection is not possible.",
-            "undo": "Choose another camera relay on the Camera relay tab: Finest stops the add-on. "
+            "undo": "Choose another camera relay under Remote › Camera relay: Finest stops the add-on. "
             "Uninstall it in Settings › Add-ons.",
         }
     ]
@@ -539,13 +545,46 @@ async def _core_items(hass, pkg) -> list[dict[str, Any]]:
             }
         )
     urls = recorded.get(CHANGE_CORE_URLS)
-    if isinstance(urls, dict):
+    remote_off = False
+    try:
+        from . import remote_tunnel  # noqa: PLC0415
+
+        remote_off = remote_tunnel.installation_remote_off(hass)
+    except Exception:  # noqa: BLE001
+        remote_off = False
+    if isinstance(urls, dict) and remote_off:
+        # The owner chose Off: Finest set only the local URL; the remote one
+        # is the owner's (put back when Off was chosen, or theirs since).
+        current = str(getattr(hass.config, "external_url", "") or "").strip().rstrip("/")
+        items.append(
+            {
+                "label": "Home Assistant URLs",
+                "detail": f"local {urls.get('internal_url') or '—'} · remote {current or 'not set'} "
+                "(yours: Finest provides no remote access while its remote access is Off)",
+                "why": "The installation's own local address, so phones and QR codes reach it at home.",
+                "undo": "Settings › System › Network. Choosing Finest Direct or Finest Remote sets the "
+                "remote one to the Finest address again; Off puts yours back.",
+            }
+        )
+    elif isinstance(urls, dict):
         items.append(
             {
                 "label": "Home Assistant URLs",
                 "detail": f"local {urls.get('internal_url') or '—'} · remote {urls.get('external_url') or '—'}",
                 "why": "The installation's own addresses, so phones and QR codes reach it.",
                 "undo": "Settings › System › Network. Finest sets them again when the installation's address changes.",
+            }
+        )
+    remote = recorded.get(CHANGE_FINEST_REMOTE_URL)
+    current_external = str(getattr(hass.config, "external_url", "") or "").strip().rstrip("/")
+    if isinstance(remote, dict) and remote.get("external_url") == current_external:
+        items.append(
+            {
+                "label": "Home Assistant remote URL",
+                "detail": f"{current_external} · was {remote.get('previous_external_url') or 'not set'}",
+                "why": "You chose the Finest Remote address as Home Assistant's own remote address.",
+                "undo": "Put the old address back on the Remote access card. "
+                "Switching Finest Remote off puts it back too.",
             }
         )
     proxy = recorded.get(CHANGE_HTTP_PROXY)

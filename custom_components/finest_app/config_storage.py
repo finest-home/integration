@@ -8,17 +8,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from homeassistant.helpers.storage import Store
 
 from . import owner_resident_storage as ors
 from . import sync_group_storage as fsg
+from .store_merge import LoadedConfig, merge_changes
 
 STORAGE_SUBDIR_FINEST = "finest"
 STORAGE_KEY_CONFIG = f"{STORAGE_SUBDIR_FINEST}/config"
@@ -199,6 +201,30 @@ def get_store(hass, domain: str, storage_key: str) -> Store:
     return store
 
 
+def write_lock(hass, domain: str) -> asyncio.Lock:
+    """Held round every read-then-write of these stores (SEC-82).
+
+    Home Assistant reads a store from disk, and from the old file while a write
+    of it is under way, so without this a save could start from a copy that was
+    already replaced. Only functions in this module take it: it does not nest.
+    """
+    root = hass.data.setdefault(domain, {})
+    lock = root.get("finest_config_write_lock")
+    if lock is None:
+        lock = root["finest_config_write_lock"] = asyncio.Lock()
+    return lock
+
+
+def sign_in_lock(hass, domain: str) -> asyncio.Lock:
+    """One sign-in at a time from reading its row to saving it, so a ticket that
+    works once lets in one phone."""
+    root = hass.data.setdefault(domain, {})
+    lock = root.get("finest_sign_in_lock")
+    if lock is None:
+        lock = root["finest_sign_in_lock"] = asyncio.Lock()
+    return lock
+
+
 async def load_user_entry(hass, domain: str, username: str) -> dict | None:
     un = norm_username(username)
     if not un:
@@ -228,6 +254,16 @@ async def save_user_entry(hass, domain: str, username: str, entry: dict) -> None
 async def save_global_only(hass, domain: str, global_entry: dict) -> None:
     payload = {"__global__": global_entry if isinstance(global_entry, dict) else {}}
     await get_store(hass, domain, STORAGE_KEY_CONFIG).async_save(payload)
+
+
+async def edit_global(hass, domain: str, change: Callable[[dict], None]) -> dict:
+    """Change the home's settings as they are stored now, and return them."""
+    async with write_lock(hass, domain):
+        raw = await get_store(hass, domain, STORAGE_KEY_CONFIG).async_load()
+        global_entry = get_global_entry(raw if isinstance(raw, dict) else {})
+        change(global_entry)
+        await save_global_only(hass, domain, global_entry)
+    return global_entry
 
 
 async def save_session_signals(hass, domain: str, box: dict) -> None:
@@ -278,9 +314,83 @@ async def delete_user_entry(hass, domain: str, username: str) -> None:
 
 
 async def persist_merged(hass, domain: str, data: dict) -> None:
-    """Write merged in-memory config into split stores."""
+    """Save what the caller changed since ``load_merged`` (store_merge.py).
+
+    A plain dict has no "since": it replaces the store, as a whole.
+    """
     if not isinstance(data, dict):
         data = {}
+    async with write_lock(hass, domain):
+        if isinstance(data, LoadedConfig):
+            await _persist_changes(hass, domain, data)
+            data.rebase()
+        else:
+            await _persist_whole(hass, domain, data)
+
+
+def _user_rows(data: dict) -> dict[str, dict]:
+    return {
+        norm_username(key): row
+        for key, row in data.items()
+        if is_user_storage_key(key) and norm_username(key) and isinstance(row, dict)
+    }
+
+
+async def _persist_changes(hass, domain: str, data: LoadedConfig) -> None:
+    raw = await get_store(hass, domain, STORAGE_KEY_CONFIG).async_load() or {}
+    stored_global = get_global_entry(raw if isinstance(raw, dict) else {})
+    listed = stored_global.get(CONF_USER_STORAGE_KEYS)
+    stored_keys = {
+        un for k in (listed if isinstance(listed, list) else []) if (un := norm_username(str(k or "")))
+    }
+    was, now = _user_rows(data.base), _user_rows(data)
+
+    removed = (set(was) - set(now)) & stored_keys
+    added = set(now) - set(was)
+    # A row that was there when this started and is gone now belongs to somebody
+    # removed meanwhile. It is not written back.
+    changed = {un for un in set(now) & set(was) & stored_keys if now[un] != was[un]}
+    user_keys = sorted((stored_keys - removed) | added)
+
+    for un in sorted(removed):
+        await delete_user_entry(hass, domain, un)
+
+    mine = get_global_entry(data)
+    mine[CONF_USER_STORAGE_KEYS] = user_keys
+    mine[CONF_CONFIG_STORAGE_VERSION] = CONFIG_STORAGE_VERSION
+    global_entry = merge_changes(get_global_entry(data.base), mine, stored_global)
+    global_entry = {
+        **global_entry,
+        CONF_USER_STORAGE_KEYS: user_keys,
+        CONF_CONFIG_STORAGE_VERSION: CONFIG_STORAGE_VERSION,
+    }
+    if global_entry != stored_global:
+        await save_global_only(hass, domain, global_entry)
+
+    signals = data.get(USER_SESSION_SIGNALS)
+    signals = dict(signals) if isinstance(signals, dict) else {}
+    stored_signals = await get_store(hass, domain, STORAGE_KEY_SESSION_SIGNALS).async_load()
+    stored_signals = stored_signals if isinstance(stored_signals, dict) else {}
+    base_signals = data.base.get(USER_SESSION_SIGNALS)
+    box = merge_changes(
+        base_signals if isinstance(base_signals, dict) else {}, signals, stored_signals
+    )
+    box = {k: v for k, v in box.items() if norm_username(str(k or "")) not in removed}
+    if box != stored_signals:
+        await save_session_signals(hass, domain, box)
+    data[USER_SESSION_SIGNALS] = signals
+
+    for un in sorted(added | changed):
+        stored = await load_user_entry(hass, domain, un) if un in stored_keys else None
+        row = now[un]
+        if isinstance(stored, dict):
+            row = merge_changes(was.get(un, {}), row, stored)
+            if row == stored:
+                continue
+        await save_user_entry(hass, domain, un, row)
+
+
+async def _persist_whole(hass, domain: str, data: dict) -> None:
     global_store = get_store(hass, domain, STORAGE_KEY_CONFIG)
     prev_raw = await global_store.async_load() or {}
     prev_global = get_global_entry(prev_raw if isinstance(prev_raw, dict) else {})
@@ -400,7 +510,8 @@ async def load_merged(hass, domain: str) -> dict:
 
     global_entry = get_global_entry(raw_config)
 
-    merged: dict[str, Any] = {"__global__": copy.deepcopy(global_entry)}
+    merged = LoadedConfig()
+    merged["__global__"] = copy.deepcopy(global_entry)
     signals = await get_store(hass, domain, STORAGE_KEY_SESSION_SIGNALS).async_load() or {}
     merged[USER_SESSION_SIGNALS] = signals if isinstance(signals, dict) else {}
 
@@ -412,9 +523,14 @@ async def load_merged(hass, domain: str) -> dict:
     except (TypeError, ValueError):
         stored_version = 0
     if user_keys and stored_version < _INJECTIVE_USER_DIRS_VERSION:
-        await _migrate_to_injective_user_dirs(hass, domain, user_keys)
-        global_entry[CONF_CONFIG_STORAGE_VERSION] = CONFIG_STORAGE_VERSION
-        await save_global_only(hass, domain, global_entry)
+        async with write_lock(hass, domain):
+            # Another load may have done it while this one waited.
+            raw_config = await config_store.async_load() or {}
+            global_entry = get_global_entry(raw_config)
+            if int(global_entry.get(CONF_CONFIG_STORAGE_VERSION) or 0) < _INJECTIVE_USER_DIRS_VERSION:
+                await _migrate_to_injective_user_dirs(hass, domain, user_keys)
+                global_entry[CONF_CONFIG_STORAGE_VERSION] = CONFIG_STORAGE_VERSION
+                await save_global_only(hass, domain, global_entry)
         merged["__global__"] = copy.deepcopy(global_entry)
     seen: set[str] = set()
     for raw_key in user_keys:
@@ -426,4 +542,5 @@ async def load_merged(hass, domain: str) -> dict:
         if isinstance(entry, dict):
             merged[un] = entry
 
+    merged.rebase()
     return merged

@@ -261,9 +261,11 @@ async def async_notify_owners(
     *,
     send: Callable[..., Any] | None = None,
     seconds: int | None = None,
+    message: str = "",
+    tag: str = "finest_alarm_code_lockout",
 ) -> int:
-    """Push the lockout to every ready device of an owner or co-owner;
-    returns how many took it."""
+    """Push the lockout, or ``message``, to every ready device of an owner or
+    co-owner; returns how many took it."""
     try:
         if send is None:
             from . import _send_push_to_device_info as send  # noqa: PLC0415
@@ -280,7 +282,7 @@ async def async_notify_owners(
         tokens = hass.data.get(DOMAIN, {}).get("push_tokens") or {}
         if not owners or not isinstance(tokens, dict):
             return 0
-        message = await lockout_message(hass, entity_id, user_id, seconds=seconds)
+        message = message or await lockout_message(hass, entity_id, user_id, seconds=seconds)
         sent = 0
         for device in list(tokens.values()):
             if not isinstance(device, dict) or device.get("logged_out"):
@@ -293,7 +295,7 @@ async def async_notify_owners(
                     device,
                     "Alarm",
                     message,
-                    {"tag": "finest_alarm_code_lockout"},
+                    {"tag": tag},
                 ):
                     sent += 1
             except Exception:  # noqa: BLE001 - one phone must not stop the rest

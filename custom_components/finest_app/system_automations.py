@@ -51,6 +51,7 @@ from . import doorbell_runtime as dr
 from . import main_door_blink as mdb
 from . import owner_ha_proxy as ohp
 from . import presence_engine as presence
+from .store_merge import merge_changes
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2227,8 +2228,17 @@ async def upsert_instance(
     raw_instance: dict[str, Any],
     *,
     enabled: bool | None = None,
+    base: dict[str, Any] | None = None,
+    create: bool = False,
 ) -> dict[str, Any]:
-    """Create or update one instance and (re)write its automation."""
+    """Create or update one instance and (re)write its automation.
+
+    With ``base``, the instance the caller's editor was opened on, only what they
+    changed is written: the household changes some of the same fields in the app
+    (a doorbell's opening hours), and an editor left open put the old ones back
+    (GAPS-3). With ``create`` a name already in use is refused; it replaced the
+    automation that had it (GAPS-7).
+    """
     definition_ = definition(definition_id)
     if definition_ is None:
         raise ValueError(f"Unknown Finest automation: {definition_id}.")
@@ -2236,6 +2246,17 @@ async def upsert_instance(
     instance = definition_.parse_instance(raw_instance or {})
     if instance is None:
         raise ValueError("Some settings are missing.")
+    stored = _rows(hass).get(definition_.id, {}).get(instance.slug)
+    if create and stored is not None and definition_.supports_multiple:
+        raise ValueError(
+            f"There is already one called {stored['instance'].name}. Choose another name."
+        )
+    if base is not None and stored is not None:
+        instance = definition_.parse_instance(
+            merge_changes(base, raw_instance, stored["instance"].as_dict())
+        )
+        if instance is None:
+            raise ValueError("Some settings are missing.")
     if definition_.id == DEFINITION_APPLIANCE_CYCLE and not instance.power_entity_id:
         raise ValueError("A power sensor is required.")
 

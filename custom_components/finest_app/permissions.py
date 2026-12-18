@@ -183,6 +183,13 @@ def entry_is_inactive(entry: dict | None, *, now_ts: float | None = None) -> boo
         return False
 
 
+def fmember_held(hass, data: dict, user) -> bool:
+    """``member_access.session_is_held_co_owner``, imported late (cycle)."""
+    from .member_access import session_is_held_co_owner  # noqa: PLC0415
+
+    return session_is_held_co_owner(hass, data, user)
+
+
 async def async_user_is_inactive(hass, user) -> bool:
     """Whether this *session's* member row is paused, ended or expired.
 
@@ -194,14 +201,16 @@ async def async_user_is_inactive(hass, user) -> bool:
 
     from . import session_storage as sess  # noqa: PLC0415
     from .ws_auth import _load_config_store  # noqa: PLC0415
-    from .ws_common import _session_identity_candidates  # noqa: PLC0415
+    from .ws_auth import _session_own_names  # noqa: PLC0415
 
     try:
         data = await _load_config_store(hass)
     except Exception:  # noqa: BLE001 - a broken store must deny, not crash
         return True
-    candidates = _session_identity_candidates(user)
-    if sess._session_is_configured_owner_or_co_owner(data, hass, candidates):
+    candidates = await _session_own_names(hass, user)
+    if sess._session_is_configured_owner_or_co_owner(
+        data, hass, candidates
+    ) and not fmember_held(hass, data, user):
         return False
     for candidate in sess._ordered_session_logins(candidates):
         _storage_key, entry = sess._resolve_user_storage_key_and_entry(
@@ -229,7 +238,7 @@ async def async_user_allowed(hass, user, key: str) -> bool:
     # __init__ pulls in — the same cycle-avoidance alarm_engine uses.
     from . import session_storage as sess  # noqa: PLC0415
     from .ws_auth import _load_config_store  # noqa: PLC0415
-    from .ws_common import _session_identity_candidates  # noqa: PLC0415
+    from .ws_auth import _session_own_names  # noqa: PLC0415
 
     try:
         data = await _load_config_store(hass)
@@ -240,8 +249,10 @@ async def async_user_allowed(hass, user, key: str) -> bool:
         )
         return False
 
-    candidates = _session_identity_candidates(user)
-    if sess._session_is_configured_owner_or_co_owner(data, hass, candidates):
+    candidates = await _session_own_names(hass, user)
+    if sess._session_is_configured_owner_or_co_owner(
+        data, hass, candidates
+    ) and not fmember_held(hass, data, user):
         return True
 
     for candidate in sess._ordered_session_logins(candidates):
@@ -271,7 +282,7 @@ async def async_user_runs_household(hass, user) -> bool:
 
     from . import session_storage as sess  # noqa: PLC0415
     from .ws_auth import _load_config_store  # noqa: PLC0415
-    from .ws_common import _session_identity_candidates  # noqa: PLC0415
+    from .ws_auth import _session_own_names  # noqa: PLC0415
 
     try:
         data = await _load_config_store(hass)
@@ -282,8 +293,10 @@ async def async_user_runs_household(hass, user) -> bool:
         )
         return False
 
-    candidates = _session_identity_candidates(user)
-    if sess._session_is_configured_owner_or_co_owner(data, hass, candidates):
+    candidates = await _session_own_names(hass, user)
+    if sess._session_is_configured_owner_or_co_owner(
+        data, hass, candidates
+    ) and not fmember_held(hass, data, user):
         return True
     for candidate in sess._ordered_session_logins(candidates):
         _storage_key, entry = sess._resolve_user_storage_key_and_entry(

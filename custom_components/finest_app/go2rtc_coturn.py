@@ -144,13 +144,9 @@ async def get_from_global(hass: HomeAssistant) -> dict[str, Any]:
 
 async def set_on_global(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
     normalized = normalize_webrtc_turn_settings(data)
-    store = fcfg.get_store(hass, _DOMAIN, fcfg.STORAGE_KEY_CONFIG)
-    raw = await store.async_load()
-    if not isinstance(raw, dict):
-        raw = {}
-    global_entry = fcfg.get_global_entry(raw)
-    global_entry[CONF_WEBRTC_TURN_SETTINGS] = normalized
-    await fcfg.save_global_only(hass, _DOMAIN, global_entry)
+    await fcfg.edit_global(
+        hass, _DOMAIN, lambda entry: entry.update({CONF_WEBRTC_TURN_SETTINGS: normalized})
+    )
     return normalized
 
 

@@ -78,6 +78,7 @@ them gets the cut Finest's ``notify.<phone>`` applies (SEC-25): only
 
 from __future__ import annotations
 
+import hashlib
 from http import HTTPStatus
 import logging
 from types import SimpleNamespace
@@ -424,7 +425,38 @@ def _is_mobile_app_notify_handler(hass: Any, handler: Any) -> bool:
     root = (getattr(hass, "data", None) or {}).get("mobile_app")
     if isinstance(root, dict) and root.get("notify") is owner:
         return True
-    return type(owner).__name__ == "MobileAppNotificationService"
+    return type(owner).__name__ == "MobileAppNotificationService" or _is_group_with_phones(
+        hass, owner
+    )
+
+
+def _is_group_with_phones(hass: Any, owner: Any) -> bool:
+    """A ``notify`` group from YAML that reaches a phone (INTA-7).
+
+    It calls its services without a context, so what a member sent through it
+    looked like an automation's and passed uncut. A group of mail or chat
+    services only is left as it is.
+    """
+    if type(owner).__name__ != "GroupNotifyPlatform":
+        return False
+    names = {
+        str(item.get("action") or item.get("service") or "")
+        for item in (getattr(owner, "entities", None) or [])
+        if isinstance(item, dict)
+    }
+    if any(name.startswith("mobile_app_") for name in names):
+        return True
+    try:
+        services = hass.services.async_services_for_domain("notify")
+    except Exception:  # noqa: BLE001 - cannot tell: guard it
+        return True
+    for name in names:
+        handler = getattr(getattr(services.get(name), "job", None), "target", None)
+        if getattr(handler, _NOTIFY_GUARD_MARK, False) or str(
+            getattr(handler, "__module__", "")
+        ).startswith(__package__):
+            return True
+    return False
 
 
 async def _called_by_member(hass: Any, call: Any) -> bool:
@@ -447,7 +479,8 @@ def _guard_notify_handler(hass: Any, handler: Any) -> Any:
     from . import push_payload
 
     async def guarded(call: Any) -> Any:
-        if await _called_by_member(hass, call):
+        member = await _called_by_member(hass, call)
+        if member:
             data = dict(call.data)
             if push_payload.is_location_request(data.get("message")):
                 _LOGGER.info(
@@ -464,9 +497,19 @@ def _guard_notify_handler(hass: Any, handler: Any) -> Any:
                 call.context,
                 getattr(call, "return_response", False),
             )
-        result = handler(call)
-        if hasattr(result, "__await__"):
-            result = await result
+        try:
+            result = handler(call)
+            if hasattr(result, "__await__"):
+                result = await result
+        except Exception as err:  # noqa: BLE001 - said again without the ids
+            if not member:
+                raise
+            # Home Assistant names the webhook ids of the phones it could not
+            # reach, and the id alone is the credential (INTA-3).
+            from homeassistant.exceptions import HomeAssistantError  # noqa: PLC0415
+
+            _LOGGER.debug("notify.%s from a member failed: %s", call.service, type(err).__name__)
+            raise HomeAssistantError("The message could not be delivered to every phone.") from None
         return result
 
     setattr(guarded, _NOTIFY_GUARD_MARK, True)
@@ -566,3 +609,89 @@ def install_notify_guard(hass: Any) -> Any:
         guard_notify_service(hass, str(event.data.get("service") or ""))
 
     return hass.bus.async_listen(EVENT_SERVICE_REGISTERED, _registered)
+
+
+# --- One phone's registration is not another person's to take -----------------
+
+_REGISTRATION_GUARD_MARK = "_finest_registration_guard"
+
+
+def _live_registration_of_another(hass: Any, device_id: str, user_id: str) -> bool:
+    """Whether somebody else's phone is registered under ``device_id`` and in use.
+
+    Finest's own registrations follow their push row: once that phone has signed
+    out, or its session is gone, the id is free for the next person who signs in
+    on the same phone. Another app's registration says nothing of the kind and
+    counts as in use.
+    """
+    from . import push_session  # noqa: PLC0415
+
+    try:
+        entries = hass.config_entries.async_entries("mobile_app")
+    except Exception:  # noqa: BLE001 - cannot tell: take no chances
+        return True
+    held = [
+        entry
+        for entry in entries
+        if str((entry.data or {}).get("device_id") or "") == device_id
+        and str((entry.data or {}).get("user_id") or "") != user_id
+    ]
+    if not held:
+        return False
+    rows = ((hass.data.get("finest_app") or {}).get("push_tokens") or {}).values()
+    mine = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and str(row.get("ha_registration_device_id") or "") == device_id
+    ]
+    for entry in held:
+        if (entry.data or {}).get("app_name") != FINEST_APP_NAME or not mine:
+            return True
+    return any(
+        not row.get("logged_out") and not push_session.session_gone(hass, row) for row in mine
+    )
+
+
+def guard_registration_class(cls: Any) -> bool:
+    """Wrap ``async_step_registration`` of mobile_app's config flow; idempotent.
+
+    Home Assistant replaces the registration that has the same device id without
+    asking whose it is, and shows every signed-in user everyone's ids in the
+    device registry. A guest could register as the owner's phone and report any
+    place for it, which arrival automations believe (SEC-77). A registration for
+    an id that somebody else's phone is using gets an id of its own instead:
+    the caller's phone works, and the other one is untouched.
+    """
+    original = getattr(cls, "async_step_registration", None)
+    if original is None:
+        return False
+    if getattr(original, _REGISTRATION_GUARD_MARK, False):
+        return True
+
+    async def guarded(self: Any, user_input: dict) -> Any:
+        device_id = str((user_input or {}).get("device_id") or "")
+        user_id = str((user_input or {}).get("user_id") or "")
+        if device_id and _live_registration_of_another(self.hass, device_id, user_id):
+            own = hashlib.sha256(f"{device_id}:{user_id}".encode()).hexdigest()[:32]
+            _LOGGER.warning(
+                "A phone asked to register under another person's phone id; it was "
+                "registered separately"
+            )
+            user_input["device_id"] = own
+        return await original(self, user_input)
+
+    setattr(guarded, _REGISTRATION_GUARD_MARK, True)
+    guarded.__wrapped__ = original  # type: ignore[attr-defined]
+    cls.async_step_registration = guarded
+    return True
+
+
+def install_registration_guard() -> bool:
+    """Guard mobile_app's registration flow. Once per start."""
+    try:
+        from homeassistant.components.mobile_app import config_flow  # noqa: PLC0415
+    except Exception as err:  # noqa: BLE001 - mobile_app cannot run either
+        _LOGGER.warning("Mobile App registration guard not installed: %s", err)
+        return False
+    return guard_registration_class(config_flow.MobileAppFlowHandler)

@@ -181,6 +181,19 @@ CAPABILITY_PEOPLE_PRIMARY_LOCATIONS = "people_primary_locations"
 # recorded spans and signed clip/frame paths. Without it the app shows live
 # camera views only (no detections, timeline or Events screen).
 CAPABILITY_CAMERA_RECORDINGS = "camera_recordings"
+# Clips that play while they download (camera_clip_stream.py): the views
+# /api/finest/camera_clip/... and /api/finest/camera_clip_event/... serve a
+# Protect export index first with byte ranges, and camera_media_url takes the
+# optional "stream" to sign the first. Gated because an older appliance has no
+# such views and rejects the unknown field; the app then plays from Home
+# Assistant's own video views, downloading each clip whole first.
+CAPABILITY_CAMERA_CLIP_STREAM = "camera_clip_stream"
+# finest_app/camera_clip_status (camera_clip_stream.py): how far Home
+# Assistant is with a clip one of the views above was asked for (Protect
+# preparing it, then bytes of total), so the app's loader moves while the
+# phone has nothing yet. Gated because an older appliance has no such command;
+# the app then estimates that wait from earlier clips.
+CAPABILITY_CAMERA_CLIP_STATUS = "camera_clip_status"
 # finest_app/get_setup_devices and set_devices_shown (ws_setup.py): the app's
 # first-run setup picks which devices the household sees, room by room.
 CAPABILITY_SETUP_DEVICES = "setup_devices"
@@ -205,6 +218,29 @@ CAPABILITY_PASSKEY_HOST_BINDING = "passkey_host_binding"
 # slide's visibility from the device list. Without it the door is the old
 # per-person switch and the app keeps the doorbell sensor among Sensors.
 CAPABILITY_DOOR_ACCESS = "door_access"
+
+# alarm_set_config takes ``current_code`` / ``forgot_code`` and asks for one of
+# them when a PIN exists and is changed, removed or relaxed (ws_alarm.py).
+CAPABILITY_ALARM_PIN_CURRENT_CODE = "alarm_pin_current_code"
+
+# list_people_access and upsert_person_access answer with ``access_revision``;
+# upsert_person_access takes it back with ``extend_access`` and refuses a save
+# made on an older one (``access_changed``).
+CAPABILITY_ACCESS_REVISION = "access_revision"
+
+# get_config and save_config answer with ``dashboard_revision``; save_config
+# takes ``base_dashboard_revision`` and keeps the stored layout
+# (``layoutStaleRejected``) when it has changed since.
+CAPABILITY_DASHBOARD_REVISION = "dashboard_revision"
+
+# Finest Remote (remote_tunnel/): get_home_endpoints answers the own home's
+# e- address as effective.remote_url with resolution.remote_source
+# "finest_proxy" while the owner has chosen Finest Remote or Finest Direct and
+# it works (the same answer in both), and the app
+# may replace a remote URL it already has with exactly that address
+# (COMPATIBILITY.md, "Finest Remote"). get_remote_tunnel / set_remote_tunnel /
+# set_remote_tunnel_ha_url are the owner's, for the Finest panel.
+CAPABILITY_REMOTE_TUNNEL = "remote_tunnel"
 
 _ALL_CAPABILITIES: tuple[str, ...] = (
     CAPABILITY_CAPABILITIES,
@@ -240,10 +276,16 @@ _ALL_CAPABILITIES: tuple[str, ...] = (
     CAPABILITY_FAMILY_CALENDAR_ALERTS,
     CAPABILITY_PEOPLE_PRIMARY_LOCATIONS,
     CAPABILITY_CAMERA_RECORDINGS,
+    CAPABILITY_CAMERA_CLIP_STREAM,
+    CAPABILITY_CAMERA_CLIP_STATUS,
     CAPABILITY_SETUP_DEVICES,
     CAPABILITY_AUTOMATION_SAVE_PLACES_ENTITY,
     CAPABILITY_PASSKEY_HOST_BINDING,
     CAPABILITY_DOOR_ACCESS,
+    CAPABILITY_ALARM_PIN_CURRENT_CODE,
+    CAPABILITY_ACCESS_REVISION,
+    CAPABILITY_DASHBOARD_REVISION,
+    CAPABILITY_REMOTE_TUNNEL,
 )
 
 

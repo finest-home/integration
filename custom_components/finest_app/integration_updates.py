@@ -180,22 +180,40 @@ async def async_list_releases(hass) -> dict[str, Any]:
         }
 
 
-def _get_rollback_status_sync(hass) -> dict[str, Any]:
+def _rollback_meta_if_whole(hass) -> dict[str, Any] | None:
+    """What the kept copy is, or None when it is not a whole Finest.
+
+    A copy cut short by a full disk or a power cut was offered as "unknown"
+    version, and going back to it replaced a working Finest with half of one
+    (INTU-2). Its description is written last, with the copy's fingerprint. One
+    made by an older Finest has no fingerprint; its manifest has to match.
+    """
     rollback = _rollback_dir(hass)
-    meta_path = _rollback_meta_path(hass)
-    if not rollback.is_dir() or not any(rollback.iterdir()):
+    try:
+        meta = json.loads(_rollback_meta_path(hass).read_text(encoding="utf-8"))
+        manifest = json.loads((rollback / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or not isinstance(manifest, dict):
+        return None
+    if str(manifest.get("domain") or "") != DOMAIN:
+        return None
+    version = str(meta.get("version") or "").strip()
+    if not version or str(manifest.get("version") or "").strip() != version:
+        return None
+    expected = str(meta.get("tree_sha256") or "").strip().lower()
+    if expected and compute_tree_sha256(rollback).lower() != expected:
+        return None
+    return meta
+
+
+def _get_rollback_status_sync(hass) -> dict[str, Any]:
+    meta = _rollback_meta_if_whole(hass)
+    if meta is None:
         return {"available": False}
-    version = ""
-    backed_up_at = ""
-    build_status = ""
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            version = str(meta.get("version") or "").strip()
-            backed_up_at = str(meta.get("backed_up_at") or "").strip()
-            build_status = str(meta.get("build_status") or "").strip()
-        except Exception:
-            _LOGGER.debug("Finest releases: rollback metadata unreadable", exc_info=True)
+    version = str(meta.get("version") or "").strip()
+    backed_up_at = str(meta.get("backed_up_at") or "").strip()
+    build_status = str(meta.get("build_status") or "").strip()
     result: dict[str, Any] = {
         "available": True,
         "version": version,
@@ -218,22 +236,18 @@ def _write_rollback_meta(hass, version: str, build_status: str = "") -> None:
     status = str(build_status or "").strip()
     if status:
         payload["build_status"] = status
-    _rollback_meta_path(hass).write_text(
-        json.dumps(payload, indent=2),
-        encoding="utf-8",
-    )
+    payload["tree_sha256"] = compute_tree_sha256(_rollback_dir(hass))
+    path = _rollback_meta_path(hass)
+    staged = path.with_name(f".{path.name}.new")
+    staged.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(staged, path)
 
 
 def _backup_current_for_rollback(hass, build_status: str = "") -> None:
+    """Keep what runs now. The copy before it stays until this one is whole."""
     live = _installed_component_dir(hass)
-    rollback = _rollback_dir(hass)
-    meta = _rollback_meta_path(hass)
-    if meta.is_file():
-        meta.unlink()
-    if rollback.exists():
-        shutil.rmtree(rollback)
     if live is not None and live.is_dir():
-        shutil.copytree(live, rollback)
+        _swap_tree_in(_rollback_dir(hass), live)
         _write_rollback_meta(
             hass,
             manifest_version_at(live) or integration_version(),
@@ -518,12 +532,6 @@ async def _async_install_release_locked(hass, version: str) -> dict[str, Any]:
 
 
 async def async_restore_rollback(hass) -> dict[str, Any]:
-    status = await async_get_rollback_status(hass)
-    if not status.get("available"):
-        return {"error": "rollback_unavailable", "message": "There is no earlier version to go back to."}
-
-    restored_version = str(status.get("version") or "").strip()
-
     def _restore() -> None:
         _swap_tree_in(_live_dir(hass), _rollback_dir(hass))
 
@@ -531,6 +539,11 @@ async def async_restore_rollback(hass) -> dict[str, Any]:
     if lock.locked():
         return dict(_BUSY)
     async with lock:
+        # Inside the lock: an install replaces the copy.
+        status = await async_get_rollback_status(hass)
+        if not status.get("available"):
+            return {"error": "rollback_unavailable", "message": "There is no earlier version to go back to."}
+        restored_version = str(status.get("version") or "").strip()
         await hass.async_add_executor_job(_restore)
     return {
         "restored_version": restored_version,

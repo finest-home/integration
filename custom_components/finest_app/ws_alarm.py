@@ -165,6 +165,15 @@ async def ws_alarm_set_mode(hass, connection, msg):
     connection.send_result(msg["id"], {"status": "success"})
 
 
+_CODE_CHANGE_TEXT = {
+    "current_code_required": (
+        "Enter the current alarm PIN. If the app doesn't ask for it, update the Finest app."
+    ),
+    "invalid_code": "The current alarm PIN is wrong.",
+    "alarm_not_disarmed": "Disarm the alarm first. Without the PIN it can be changed only while the alarm is off.",
+}
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "finest_app/alarm_set_config",
@@ -173,6 +182,10 @@ async def ws_alarm_set_mode(hass, connection, msg):
         vol.Optional("clear_code"): bool,
         vol.Optional("code_arm_required"): bool,
         vol.Optional("code_disarm_required"): bool,
+        # Asked for when a PIN exists and is changed, removed or relaxed
+        # (capability ``alarm_pin_current_code``).
+        vol.Optional("current_code"): str,
+        vol.Optional("forgot_code"): bool,
         # Retired: the lock-screen Disarm it consented to is gone. Accepted
         # and ignored, because an app build gated on the alarm_instant_disarm
         # capability still has the code that sends it.
@@ -194,6 +207,24 @@ async def ws_alarm_set_config(hass, connection, msg):
             or "code_arm_required" in msg
             or "code_disarm_required" in msg
         )
+        if alarm.code_change_relaxes(hass, msg):
+            # The owner's alone, not a co-owner's (the owner, 2026-12-13).
+            from .stats_cloud import _caller_runs_the_home  # noqa: PLC0415
+
+            if not await _caller_runs_the_home(hass, connection):
+                connection.send_error(
+                    msg["id"], "not_owner", "Only the home's owner can change the alarm PIN."
+                )
+                return
+            refusal = await alarm.async_check_code_change(
+                hass,
+                current_code=msg.get("current_code"),
+                forgot_code=bool(msg.get("forgot_code")),
+                user_id=str(getattr(getattr(connection, "user", None), "id", "") or ""),
+            )
+            if refusal:
+                connection.send_error(msg["id"], refusal, _CODE_CHANGE_TEXT[refusal])
+                return
         if touches_code_config:
             await alarm.async_set_code_config(
                 hass,

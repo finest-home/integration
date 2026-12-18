@@ -119,13 +119,76 @@ def _ha_core_urls(hass):
 
 
 def _nestfi_access_snapshot(hass) -> dict:
-    """Integrator nestfi options (access_core → e-/i- URLs) for QR + WebAuthn."""
+    """Integrator nestfi options (access_core → e-/i- URLs) for QR + WebAuthn.
+
+    ``checklist`` is the installation's setup steps; an own home gets an empty
+    list (nestfi_access.checklist)."""
     try:
         from .config_flow import nestfi_options_snapshot
 
-        return nestfi_options_snapshot(_first_finest_options(hass))
+        snapshot = nestfi_options_snapshot(_first_finest_options(hass))
     except Exception:
         return nestfi.read_nestfi({})
+    try:
+        from . import install_mode  # noqa: PLC0415
+
+        installation = install_mode.is_appliance(hass)
+    except Exception:  # noqa: BLE001
+        installation = True  # keep what it had
+    if not installation:
+        snapshot["checklist"] = nestfi.checklist(snapshot, installation=False)
+    return snapshot
+
+
+def _finest_proxy_remote_url(hass) -> str:
+    """The Finest Remote address while it serves, else "" (never raises)."""
+    try:
+        from . import remote_tunnel  # noqa: PLC0415
+
+        return remote_tunnel.serving_remote_url(hass)
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("finest_app: Finest Remote state not readable", exc_info=True)
+        return ""
+
+
+def _finest_remote_off(hass) -> bool:
+    """An installation whose owner chose Off: Finest provides no remote
+    access, the home's own (if any) is the remote address (never raises)."""
+    try:
+        from . import remote_tunnel  # noqa: PLC0415
+
+        return remote_tunnel.installation_remote_off(hass)
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("finest_app: Finest Remote mode not readable", exc_info=True)
+        return False
+
+
+def _own_remote_url(hass, external: str | None = None) -> tuple[str, str]:
+    """The home's own remote address, as an own home's answer has it, never
+    a Finest ``e-`` address: Home Assistant's external URL (``external``
+    instead when given) -> ``manual_external``, else Home Assistant Link (Nabu Casa)
+    through the network helper -> ``network_helper``, else ``("", "none")``."""
+    from .remote_tunnel.manager import is_finest_remote_url  # noqa: PLC0415
+
+    ext = _str_url(getattr(hass.config, "external_url", None) if external is None else external)
+    if ext and not is_finest_remote_url(ext):
+        return ext, "manual_external"
+    for kwargs in (
+        # Home Assistant's external URL first, as on an own home; if that is
+        # the Finest address, Home Assistant Link (Nabu Casa) alone.
+        {"allow_internal": False, "allow_external": True, "allow_cloud": True},
+        {"allow_internal": False, "allow_external": False, "allow_cloud": True},
+    ):
+        try:
+            url = _str_url(ha_network.get_url(hass, **kwargs))
+        except ha_network.NoURLAvailableError:
+            continue
+        except Exception:
+            _LOGGER.debug("finest_app: remote URL not resolved via network helper", exc_info=True)
+            continue
+        if url and not is_finest_remote_url(url):
+            return url, "network_helper"
+    return "", "none"
 
 
 def _resolve_qr_urls(hass) -> tuple[str, str, dict]:
@@ -135,10 +198,55 @@ def _resolve_qr_urls(hass) -> tuple[str, str, dict]:
     Settings, System, Network, or the automatic one when it is left on
     Automatic; the remote one as set there, or Home Assistant Cloud. Either
     may be "" (a home with no address on the internet has no remote URL).
+    While Finest Remote or Finest Direct serves an own home, the remote one is
+    its address instead, with ``remote_source: "finest_proxy"`` in both modes
+    (the app adopts the address on that value and gives it up when the home
+    stops naming it).
+
+    An installation whose owner chose Off (remote_tunnel, ``remote_mode``)
+    is answered as an own home is: its own remote address (Home Assistant's
+    external URL unless it is the Finest ``e-`` address, else Home Assistant
+    Link, else none), never ``nestfi`` or ``finest_proxy``, and
+    ``remote_mode: "off"``. The installation's names stay in
+    ``_nestfi_access_snapshot`` for passkeys and the Traefik add-on.
     """
     nest = _nestfi_access_snapshot(hass)
     nest_local = _str_url(nest.get("local_url"))
     nest_remote = _str_url(nest.get("remote_url"))
+    remote_off = _finest_remote_off(hass)
+    if remote_off:
+        ha_int, _ = _ha_core_urls(hass)
+        local_url = ha_int or nest_local
+        local_source = "manual_internal" if ha_int else ("nestfi" if nest_local else "none")
+        if not local_url:
+            try:
+                local_url = _str_url(
+                    ha_network.get_url(
+                        hass, allow_internal=True, allow_external=False,
+                        allow_cloud=False, prefer_external=False,
+                    )
+                )
+                if local_url:
+                    local_source = "automatic"
+            except Exception:  # noqa: BLE001 - NoURLAvailableError among them
+                pass
+        remote_url, remote_source = _own_remote_url(hass)
+        ext = _str_url(getattr(hass.config, "external_url", None))
+        return (
+            local_url,
+            remote_url,
+            {
+                "source": "ha_core_network_settings",
+                "has_internal": bool(ha_int),
+                "has_local": bool(local_url),
+                "local_source": local_source,
+                "has_manual_external": remote_source == "manual_external" and bool(ext),
+                "has_external": bool(remote_url),
+                "remote_source": remote_source,
+                "remote_mode": "off",
+                "checklist": nest.get("checklist") or [],
+            },
+        )
     if nest_local and nest_remote:
         return (
             nest_local,
@@ -204,6 +312,16 @@ def _resolve_qr_urls(hass) -> tuple[str, str, dict]:
                 "finest_app: remote URL not resolved via network helper",
                 exc_info=True,
             )
+
+    # Finest Remote and Finest Direct (remote_tunnel/): once the owner of an
+    # own home chose one and it works (certificate present; a link waiting at
+    # some site, or the Finest Direct port open), the remote address is the
+    # home's e- name. Home Assistant's own external
+    # URL and the local address stay as they are; ha_core reports them.
+    proxy_remote = _finest_proxy_remote_url(hass)
+    if proxy_remote:
+        remote_url = proxy_remote
+        remote_source = "finest_proxy"
 
     meta = {
         "source": "ha_core_network_settings",
@@ -586,7 +704,19 @@ def _storage_keys_for_person_entity_id(data: dict, person_entity_id: str, *, has
         if _person_entity_id_matches_storage_row(hass, data, key, target, entry):
             out.append(_norm_username(key))
     out.sort()
-    return out
+    # ``person.<login>`` is only another name for a row while no row says that
+    # person is its own. Login ``filip`` (person ``filip_b``) and login
+    # ``filip.p`` (person ``filip``) are two people: treating them as one merged
+    # their rows and dropped one (SEC-74).
+    own = [
+        key
+        for key in out
+        if _resolved_person_entity_id_for_storage_row(
+            hass, data, key, _get_user_entry(data, key)
+        )
+        == target
+    ]
+    return own or out
 
 
 def _canonical_storage_key_for_person(
@@ -1000,6 +1130,32 @@ def _get_user_entry(data: dict, username: str) -> dict | None:
     return raw if isinstance(raw, dict) else None
 
 
+async def _session_own_names(hass, user) -> set[str]:
+    """The names a session may act under: its logins, and the name derived from
+    an email login only while nobody else signs in with it.
+
+    ``ana@b.com`` also answers to ``ana`` so that an owner or a row written
+    without the domain is found. A separate member whose login is ``ana`` is
+    somebody else: the derived name opened their row and got their sign-in
+    code (SEC-74). When the logins cannot be read, the derived name is dropped.
+    """
+    names = {_norm_username(c) for c in _session_identity_candidates(user)} - {""}
+    derived = names - _session_logins_for_owner_matching(names)
+    if not derived:
+        return names
+    own_id = str(getattr(user, "id", "") or "")
+    try:
+        taken = {
+            _norm_username((getattr(cred, "data", None) or {}).get("username", ""))
+            for other in await hass.auth.async_get_users()
+            if str(getattr(other, "id", "") or "") != own_id
+            for cred in (getattr(other, "credentials", None) or [])
+        }
+    except Exception:  # noqa: BLE001 - cannot tell: the exact logins still work
+        return names - derived
+    return names - (derived & taken)
+
+
 async def _authorize_session_user_or_error(hass, connection, msg, username: str):
     ws_user = getattr(connection, "user", None)
     if ws_user is None:
@@ -1007,8 +1163,7 @@ async def _authorize_session_user_or_error(hass, connection, msg, username: str)
     preferred_norm = _norm_username(username)
     if not preferred_norm:
         return None, "invalid_user", "The account name is missing."
-    cands = _session_identity_candidates(ws_user)
-    if not any(_norm_username(c) == preferred_norm for c in cands):
+    if preferred_norm not in await _session_own_names(hass, ws_user):
         return None, "forbidden", "This request is for a different account than the one signed in."
     return ws_user, None, None
 
@@ -1029,6 +1184,10 @@ async def _authorize_owner_or_error(hass, connection, msg, username: str):
             actor_person = _find_guest_slot_person_id_for_session(hass, data, user)
         if actor_person and _person_id_in_co_owner_list(actor_person, owner_person_ids):
             return user, None, None
+        from .member_access import session_is_held_co_owner  # noqa: PLC0415
+
+        if session_is_held_co_owner(hass, data, user):
+            return None, "not_owner", "Your access to this home is paused or has ended."
         if actor_person and _person_id_in_co_owner_list(actor_person, co_owners):
             return user, None, None
         if _username_matches_configured_owner_lists(
@@ -1115,6 +1274,10 @@ async def _authorize_scene_upsert_or_error(
         return await _authorize_owner_or_error(hass, connection, msg, username)
 
     if scene_bootstrap.is_finest_custom_scene_config_id(sid):
+        from .permissions import async_user_is_inactive  # noqa: PLC0415
+
+        if await async_user_is_inactive(hass, ws_user):
+            return None, "forbidden", "Your access to this home is paused or has ended."
         owner_user, owner_code, owner_err = await _authorize_owner_or_error(
             hass, connection, msg, username
         )

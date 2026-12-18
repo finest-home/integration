@@ -370,6 +370,17 @@ async def async_confirm(hass, slug: str, ring_id: str = "", by: str = "") -> boo
     they can answer a ring that is actually waiting here, which cross-home is
     nothing at all.
     """
+    quoted = str(ring_id or "").strip()
+    if quoted and quoted != state_for(hass, slug).last_ring_id:
+        # Before the waiting ring is looked at: an old notification, or one from
+        # another home with a doorbell of this name, opened the door for whoever
+        # was standing there now (INTF-15).
+        _LOGGER.info(
+            "Finest doorbell %s: did not unlock because the request did not "
+            "come from the latest ring at this home",
+            slug,
+        )
+        return False
     if confirm(hass, slug, by):
         return True
 
@@ -379,7 +390,6 @@ async def async_confirm(hass, slug: str, ring_id: str = "", by: str = "") -> boo
     if instance is None:
         return False
 
-    quoted = str(ring_id or "").strip()
     if not quoted:
         # Logged, because it is otherwise a completely silent refusal: no
         # unlock, no error, and an app saying the door would not open.
@@ -389,14 +399,6 @@ async def async_confirm(hass, slug: str, ring_id: str = "", by: str = "") -> boo
             slug,
         )
         return False
-    if quoted != state_for(hass, slug).last_ring_id:
-        _LOGGER.info(
-            "Finest doorbell %s: did not unlock because the request did not "
-            "come from a ring at this home",
-            slug,
-        )
-        return False
-
     policy = db.DoorbellPolicy(instance.settings, state_for(hass, instance.slug))
     # spend=False, exactly as for a ring answered inside the window: a person
     # looking and deciding is not the house admitting a caller unattended.
@@ -578,13 +580,16 @@ async def _notify(
         # drops it instead of delivering it late.
         "ttl": int(instance.settings.confirm_window_seconds) + 60,
     }
+    from . import snapshot_access as fsnap  # noqa: PLC0415
+
+    # Which home rang, with or without a picture: two homes can each have a
+    # "front door" (APPN-9).
+    data.update(await fsnap.async_push_home_fields(hass))
     if snapshot_token:
         # "image" is what the notification service extension reads to attach
         # the picture -- signed, because that extension has no session of its
         # own; "snapshot_path" is what the drawer reads, with the app's token,
         # to use it as the camera's poster. See snapshot_access.
-        from . import snapshot_access as fsnap  # noqa: PLC0415
-
         data.update(await fsnap.async_push_image_fields(hass, snapshot_token))
 
     await hass.services.async_call(
@@ -626,6 +631,10 @@ async def _retract_ring_notification(hass, instance, unlocked: bool) -> None:
     if not frelay.available(hass):
         return
 
+    from . import snapshot_access as fsnap  # noqa: PLC0415
+
+    # A slug is the doorbell's name: a phone in two homes has to know whose.
+    home = await fsnap.async_push_home_fields(hass)
     tokens = hass.data.get(DOMAIN, {}).get("push_tokens", {}) or {}
     seen: set[str] = set()
     for row in tokens.values():
@@ -648,6 +657,7 @@ async def _retract_ring_notification(hass, instance, unlocked: bool) -> None:
                     "push": {"content-available": 1},
                     "doorbell_resolved": instance.slug,
                     "unlocked": unlocked,
+                    **home,
                 },
                 kind="background",
                 urgency="high",
@@ -743,7 +753,6 @@ async def async_handle_ring(
     # DoorbellState.last_ring_id: it is what stops a notification from one home
     # opening a same-named door on another.
     ring_id = secrets.token_urlsafe(12)
-    state.last_ring_id = ring_id
     record = _amend_ring(state, record, ring_id=ring_id)
 
     copy_ = instance.messages(getattr(hass.config, "language", None))
@@ -762,6 +771,9 @@ async def async_handle_ring(
         ):
             record = _amend_ring(state, record, has_picture=True)
 
+    # Only now, when phones hear of it: while the picture was taken, somebody
+    # answering the ring before this one was refused for quoting its id.
+    state.last_ring_id = ring_id
     hass.bus.async_fire(
         EVENT_DOORBELL_RING,
         {
@@ -901,24 +913,29 @@ async def _unlock_and_verify(hass, instance, policy, now, *, spend: bool) -> boo
         _LOGGER.exception("Finest doorbell %s: could not unlock", instance.slug)
         return False
 
-    # Same guard async_wait_for_door applies, so a doorbell with nothing to
-    # wait on records here rather than through a task that returns instantly.
+    # Recorded now, whatever the visitor does next. Waiting for the door first
+    # left "let the next visitor in" on when they took longer than the few
+    # seconds it waits, and the next person who rang was let in too (INTF-4).
+    was_armed = policy.is_pre_armed(now)
+    policy.record_unlock(now, spend_allowance=spend)
+    if was_armed:
+        _announce_arm_changed(hass, instance.slug)
     if (
-        instance.door_contact_entity_id
+        spend
+        and instance.door_contact_entity_id
         and instance.settings.door_open_timeout_seconds > 0
     ):
-        hass.async_create_task(
-            _async_record_if_door_opens(hass, instance, policy, now, spend=spend)
-        )
-    else:
-        policy.record_unlock(now, spend_allowance=spend)
+        hass.async_create_task(_async_give_back_unless_opened(hass, instance, policy, now))
     return True
 
 
-async def _async_record_if_door_opens(
-    hass, instance, policy, now, *, spend: bool
-) -> None:
-    """Spend the allowance only if the door actually opened. Never raises.
+#: How long the door has to open before the day's allowance is given back. Much
+#: longer than the lock stays released: the question is whether they came in.
+DOOR_USED_SECONDS = 60
+
+
+async def _async_give_back_unless_opened(hass, instance, policy, now) -> None:
+    """Give the day's allowance back if nobody walked in. Never raises.
 
     Runs detached: the household has already been told the lock released, and
     a gate that nobody walked through should not cost them a slot.
@@ -927,18 +944,12 @@ async def _async_record_if_door_opens(
         opened = await async_wait_for_door(
             hass,
             instance.door_contact_entity_id,
-            instance.settings.door_open_timeout_seconds,
+            max(instance.settings.door_open_timeout_seconds, DOOR_USED_SECONDS),
         )
-        if not opened:
+        if opened:
             return
-        policy.record_unlock(now, spend_allowance=spend)
+        policy.give_back_unlock(now)
         await _persist(hass)
-        # record_unlock just used up any "let the next visitor in" arm. This
-        # runs after EVENT_DOORBELL_RESOLVED (it waits for the door), so the
-        # switch's own refresh on that event read the arm before it was spent
-        # and kept publishing "on": the app showed the door still armed after
-        # the visitor it was armed for had walked in.
-        _announce_arm_changed(hass, instance.slug)
     except Exception:  # noqa: BLE001
         _LOGGER.exception(
             "Finest doorbell %s: could not record the unlock", instance.slug

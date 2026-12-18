@@ -708,8 +708,34 @@ async def post_config_backup(hass, options: dict, payload: dict) -> dict[str, An
         }
 
 
+#: ``mode`` values ``GET /api/v1/nestfi/access`` takes (backend-api 2026.12.5):
+#: ``proxy`` is Finest Remote, ``direct`` the installation's own address,
+#: ``off`` no remote access from Finest (the e- name's records are removed).
+NESTFI_ACCESS_MODES = ("proxy", "direct", "off")
+
+
+def _error_code(body: str) -> str:
+    """The machine code of a refused answer, or "": the ``error`` field when it
+    is one (``remote_not_available``, ``too_many_address_changes``), else a
+    ``message`` that is one (Nest's ``BadRequestException('invalid_wan_ip')``
+    puts it there and "Bad Request" in ``error``)."""
+    try:
+        parsed = json.loads(body) if body else None
+    except Exception:  # noqa: BLE001
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    for key in ("error", "message"):
+        value = parsed.get(key)
+        if isinstance(value, str) and value and all(
+            c.islower() or c.isdigit() or c == "_" for c in value
+        ):
+            return value
+    return ""
+
+
 async def fetch_nestfi_access(
-    hass, options: dict, *, wan_ip: str | None = None
+    hass, options: dict, *, wan_ip: str | None = None, mode: str | None = None
 ) -> dict[str, Any]:
     """GET /api/v1/nestfi/access — automated DNS + ACME credential brokering.
 
@@ -724,6 +750,19 @@ async def fetch_nestfi_access(
     ``wan_ip`` is an optional public IPv4 override for homes that reach the
     API over a private path (DR/LAN); the backend prefers a public observed
     client IP when available.
+
+    ``mode`` (``proxy``, ``direct`` or ``off``) asks for an installation's
+    remote mode, sent only by the owner's choice (remote_tunnel/manager.py);
+    without it the request is exactly what it always was and the home stays
+    in its stored mode. A refusal carries ``error``, the backend's code
+    (``remote_not_available``, ``invalid_wan_ip``,
+    ``too_many_address_changes``, ``invalid_mode`` from a backend that does
+    not know ``off``, ``mode_change_cooldown`` while a change of mode waits),
+    when it sent one. A 429 also carries what it said about when to come
+    back, unchecked: ``retry_after`` (the Retry-After header, seconds),
+    ``retry_at`` and ``retry_after_seconds`` (the body's ``retry_at`` and
+    ``retryAfterSeconds``); the caller bounds them (remote_tunnel/manager.py
+    ``cooldown_retry_at``).
     """
     norm = fstats.normalize_stats_options(options)
     if not fstats.has_home_token(norm):
@@ -733,6 +772,10 @@ async def fetch_nestfi_access(
     url = f"{base}/api/v1/nestfi/access"
     override = nestfi.normalize_public_ipv4(wan_ip)
     params = {"wan_ip": override} if override else None
+    if mode is not None:
+        if mode not in NESTFI_ACCESS_MODES:
+            raise ValueError(f"unknown remote mode {mode!r}")
+        params = {**(params or {}), "mode": mode}
     session = async_get_clientsession(hass)
     try:
         async with session.get(
@@ -743,11 +786,18 @@ async def fetch_nestfi_access(
         ) as resp:
             body = await resp.text()
             if resp.status >= 400:
-                return {
+                failed = {
                     "ok": False,
                     "status": resp.status,
                     "message": _connection_error_message(resp.status, body),
                 }
+                code = _error_code(body)
+                if code:
+                    failed["error"] = code
+                if resp.status == 429:
+                    headers = getattr(resp, "headers", None) or {}
+                    failed.update(_wait_fields(headers.get("Retry-After"), body))
+                return failed
             try:
                 data = json.loads(body) if body else {}
             except Exception:
@@ -757,6 +807,114 @@ async def fetch_nestfi_access(
             return {**data, "ok": True}
     except Exception:
         _LOGGER.debug("Finest stats: nestfi access fetch failed", exc_info=True)
+        return {
+            "ok": False,
+            "message": "Could not reach Finest. Check the internet connection.",
+        }
+
+
+#: What ``POST /api/v1/nestfi/probe`` answers (backend-api after release 2026.12.5;
+#: an older one answers 404).
+PROBE_STAGES = ("connect", "tls", "certificate", "ok")
+PROBE_DETAILS = (
+    "timeout",
+    "refused",
+    "reset",
+    "no_route",
+    "tls_alert",
+    "wrong_certificate",
+    "expired_certificate",
+    "untrusted_certificate",
+    "ok",
+)
+
+
+def _retry_after(value: Any) -> int | None:
+    try:
+        seconds = int(str(value or "").strip())
+    except ValueError:
+        return None
+    return seconds if 0 < seconds <= 24 * 3600 else None
+
+
+def _wait_fields(header: Any, body: str) -> dict[str, Any]:
+    """What a 429 says about when to come back: ``retry_after`` from the
+    Retry-After header, ``retry_at`` and ``retry_after_seconds`` from the
+    body (``retry_at``, ``retryAfterSeconds``). Only well-formed values;
+    the caller decides what to believe."""
+    out: dict[str, Any] = {}
+    wait = _retry_after(header)
+    if wait is not None:
+        out["retry_after"] = wait
+    try:
+        parsed = json.loads(body) if body else None
+    except Exception:  # noqa: BLE001
+        parsed = None
+    if isinstance(parsed, dict):
+        retry_at = parsed.get("retry_at")
+        if isinstance(retry_at, str) and retry_at.strip():
+            out["retry_at"] = retry_at.strip()[:64]
+        seconds = parsed.get("retryAfterSeconds")
+        if isinstance(seconds, int) and not isinstance(seconds, bool):
+            out["retry_after_seconds"] = seconds
+    return out
+
+
+async def probe_nestfi_direct(hass, options: dict) -> dict[str, Any]:
+    """POST /api/v1/nestfi/probe: Finest connects to this home's own public
+    address (the one its Finest name points at) on port 443 and checks the
+    TLS handshake for the home's name. Nothing is sent but the home token:
+    Finest chooses the address and the port.
+
+    ``{"ok": True, "reachable", "stage", "detail", "checked_at", "address"}``
+    with stage and detail from fixed sets, or ``{"ok": False, "status"?,
+    "error"?, "retry_after"?, "message"}``: 404 from a Finest server without
+    the check, 503 ``probe_unavailable``, 429 with Retry-After, 409 when Finest
+    has no Finest Direct address for the home."""
+    norm = fstats.normalize_stats_options(options)
+    if not fstats.has_home_token(norm):
+        return {"ok": False, "message": "This home is not connected to Finest yet."}
+    base = norm[fstats.CONF_STATS_BACKEND_URL].rstrip("/")
+    token = norm[fstats.CONF_STATS_HOME_TOKEN]
+    url = f"{base}/api/v1/nestfi/probe"
+    try:
+        session = async_get_clientsession(hass)
+        async with session.post(url, headers=_headers(token), timeout=30) as resp:
+            body = await resp.text()
+            if resp.status >= 400:
+                failed: dict[str, Any] = {
+                    "ok": False,
+                    "status": resp.status,
+                    "message": _connection_error_message(resp.status, body),
+                }
+                code = _error_code(body)
+                if code:
+                    failed["error"] = code
+                wait = _retry_after(resp.headers.get("Retry-After"))
+                if wait is not None:
+                    failed["retry_after"] = wait
+                return failed
+            try:
+                data = json.loads(body) if body else None
+            except Exception:  # noqa: BLE001
+                data = None
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("reachable"), bool)
+                or data.get("stage") not in PROBE_STAGES
+                or data.get("detail") not in PROBE_DETAILS
+            ):
+                return {"ok": False, "message": "Finest sent an answer that could not be read."}
+            return {
+                "ok": True,
+                "reachable": data["reachable"],
+                "stage": data["stage"],
+                "detail": data["detail"],
+                "checked_at": str(data.get("checkedAt") or ""),
+                "address": nestfi.normalize_public_ipv4(data.get("address")) or "",
+            }
+    except Exception:
+        _LOGGER.debug("Finest stats: Finest Direct check failed", exc_info=True)
         return {
             "ok": False,
             "message": "Could not reach Finest. Check the internet connection.",

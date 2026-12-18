@@ -239,6 +239,32 @@ async def _request(hass: HomeAssistant, method: str, url: str, *, token: str = "
         return resp.status, parsed
 
 
+async def _async_key_lost(hass: HomeAssistant, data: dict[str, Any]) -> bool:
+    """Whether Finest holds no key for this installation, or another one.
+
+    Asked once per start, and only of an installation: an own home is its key.
+    No answer is not an answer: the registration then stays as it is.
+    """
+    runtime = hass.data.setdefault(DOMAIN, {})
+    if runtime.get("home_key_checked") or data.get("install_type") != "appliance":
+        return False
+    token = await async_home_token(hass)
+    if not token:
+        return False
+    try:
+        status, body = await _request(hass, "GET", f"{api_url(data)}/api/v1/homes/self", token=token)
+    except Exception as exc:  # noqa: BLE001 - offline at start is normal
+        _LOGGER.debug("Finest: could not check this home's key (details: %s)", exc)
+        return False
+    if status != 200 or "hasKey" not in body:
+        return False
+    runtime["home_key_checked"] = True
+    if not body["hasKey"]:
+        return True
+    # A backend from before December 2026 does not say which key it holds.
+    return bool(body.get("key")) and body["key"] != public_key(data)
+
+
 async def async_ensure_registered(hass: HomeAssistant, *, label: str = "") -> dict[str, Any]:
     """Make sure the account service knows this home and its key.
 
@@ -246,8 +272,15 @@ async def async_ensure_registered(hass: HomeAssistant, *, label: str = "") -> di
     the operator created. An own home has none: it registers itself and
     keeps the token it gets back. Both end with ``home_id`` stored. Failures
     are remembered for a while so a boot loop cannot hammer the service.
+
+    An installation asks once per start whether Finest still holds its key: an
+    operator may have cleared it, or someone with the old token may have
+    attached theirs.
     """
     data = await async_load(hass)
+    if is_registered(data) and data.get("key_attached") and await _async_key_lost(hass, data):
+        data = {**data, "key_attached": False, "last_error": ""}
+        await _save(hass, data)
     if is_registered(data) and data.get("key_attached"):
         return {"registered": True, "home_id": home_id(data), "install_type": data.get("install_type") or ""}
     last = float(data.get("last_attempt_at") or 0)
@@ -275,6 +308,8 @@ async def async_ensure_registered(hass: HomeAssistant, *, label: str = "") -> di
                 if status not in (200, 201):
                     raise RuntimeError(f"attach_key_failed_{status}_{body.get('message', '')}")
                 data["home_id"] = str(body.get("homeId") or data["home_id"])
+            elif body.get("key") and body["key"] != public_key(data):
+                raise RuntimeError("other_key_attached")
         else:
             status, body = await _request(
                 hass, "POST", f"{base}/api/v1/homes/register",

@@ -63,13 +63,15 @@ def setup_device_catalog(hass) -> list[dict]:
         if _everyday(entry):
             everyday.setdefault(device_id, []).append(entry)
     out: list[dict] = []
-    for device in dev_reg.devices.values():
+    # Look devices up by id (``async_get``): reading ``dev_reg.devices`` as a
+    # mapping is deprecated and stops working in Home Assistant 2027.9.
+    for device_id, entries in everyday.items():
+        device = dev_reg.async_get(device_id)
+        if device is None:
+            continue
         if getattr(device, "disabled_by", None) is not None:
             continue
         if getattr(device, "entry_type", None) == dr.DeviceEntryType.SERVICE:
-            continue
-        entries = everyday.get(device.id)
-        if not entries:
             continue
         area = area_reg.async_get_area(device.area_id) if device.area_id else None
         entity_ids = sorted(e.entity_id for e in entries)

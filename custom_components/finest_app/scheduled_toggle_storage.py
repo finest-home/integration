@@ -36,10 +36,18 @@ EVENT_SCHEDULED_TOGGLES_UPDATED = "finest_app_scheduled_toggles_updated"
 
 ACTIONS = ("on", "off")
 
-# When re-arming after a restart, tasks whose fire time already passed are fired
-# immediately if they are only slightly overdue, otherwise dropped (so a light
-# never snaps on hours late after a long outage).
+# A task that comes due while Home Assistant is off or its device is away still
+# runs if that ends within this time, otherwise it is dropped (so a light never
+# snaps on hours late after a long outage).
 OVERDUE_GRACE = timedelta(hours=1)
+#: The same for unlocking a door or opening a gate, garage or shutter: nobody
+#: expects it long after the time they chose.
+OPENING_GRACE = timedelta(minutes=5)
+#: How often a due task looks for its device again meanwhile.
+RETRY_EVERY = timedelta(seconds=30)
+#: ``hass.data[DOMAIN][GAVE_UP_KEY]``: ``async (hass, task)``, told about a task
+#: whose device never came back in time.
+GAVE_UP_KEY = "scheduled_toggle_gave_up"
 
 #: The longest delay a timer may have: what the app's picker offers (23 h 59 m).
 #: Unbounded, a guest could leave a door unlocking weeks after their access
@@ -111,6 +119,11 @@ def _service_for(domain: str, action: str) -> str:
     if override is not None:
         return override[action]
     return "turn_on" if action == "on" else "turn_off"
+
+
+def _grace(entity_id: str, action: str | None) -> timedelta:
+    opens = action == "on" and entity_id.split(".")[0] in _DOMAIN_SERVICE_OVERRIDES
+    return OPENING_GRACE if opens else OVERDUE_GRACE
 
 
 def _parse_fire_at(task: dict) -> datetime | None:
@@ -235,28 +248,103 @@ async def _guarded_call(hass, task: dict, *, late: bool = False) -> None:
         )
 
 
+def _retry(hass, key: str) -> None:
+    """Look at the task again in a moment; it stays listed and can be cancelled."""
+    _disarm(hass, key)
+
+    async def _run(_now: datetime) -> None:
+        await _fire(hass, key)
+
+    _unsubs(hass)[key] = async_track_point_in_time(
+        hass, _run, dt_util.utcnow() + RETRY_EVERY
+    )
+
+
+async def _superseded(hass, key: str, task: dict, action: str) -> bool:
+    """Both timers of one device are due: only the later one counts.
+
+    Each looks for its device on its own rhythm, so "unlock at 10:01, lock at
+    10:02" with the lock away until 10:03 could end with the door unlocked.
+    """
+    entity_id = str(task.get("target_entity_id") or "")
+    other = _other_task(hass, entity_id, action)
+    mine_at = _parse_fire_at(task)
+    other_at = _parse_fire_at(other) if other else None
+    if mine_at is None or other_at is None or other_at > dt_util.utcnow():
+        return False
+    loser = key if other_at >= mine_at else task_key(
+        entity_id, "off" if action == "on" else "on"
+    )
+    _disarm(hass, loser)
+    _tasks(hass).pop(loser, None)
+    await _persist(hass)
+    _notify(hass)
+    return loser == key
+
+
+def _when_started(hass, tell) -> None:
+    """Run ``tell`` once Home Assistant is up, without holding up its start."""
+    from homeassistant.helpers.start import async_at_started  # noqa: PLC0415
+
+    async def _tell(_hass) -> None:
+        await tell()
+
+    async_at_started(hass, _tell)
+
+
 async def _fire(hass, key: str) -> None:
-    task = _tasks(hass).pop(key, None)
+    task = _tasks(hass).get(key)
     _unsubs(hass).pop(key, None)
     if task is None:
         return
-    await _persist(hass)
-    _notify(hass)
-
     entity_id = str(task.get("target_entity_id") or "")
     action = normalize_action(task.get("action") or "")
+    if entity_id and action is not None and await _superseded(hass, key, task, action):
+        return
+    state = hass.states.get(entity_id) if entity_id else None
+    missing = state is None or state.state == "unavailable"
+    fire_at = _parse_fire_at(task)
+    grace = _grace(entity_id, action)
+    overdue = dt_util.utcnow() - fire_at if fire_at is not None else grace
+    if entity_id and action is not None and missing and overdue < grace:
+        # Home Assistant has just started, or the device is away for a moment:
+        # "lock the door in ten minutes" was dropped without a word (INTF-12).
+        _retry(hass, key)
+        return
+
+    _tasks(hass).pop(key, None)
+    await _persist(hass)
+    _notify(hass)
     if not entity_id or action is None:
         return
-    state = hass.states.get(entity_id)
-    if state is None or state.state == "unavailable":
-        _LOGGER.info(
-            "Finest: skipped a scheduled switch because %s is unavailable",
-            entity_id,
-        )
+    if missing:
+        await _give_up(hass, {**task, "target_entity_id": entity_id, "action": action})
         return
     await _guarded_call(
-        hass, {**task, "target_entity_id": entity_id, "action": action}
+        hass,
+        {**task, "target_entity_id": entity_id, "action": action},
+        late=overdue > RETRY_EVERY,
     )
+
+
+async def _give_up(hass, task: dict) -> None:
+    """The time came and went without the device: say so to whoever set it."""
+    _LOGGER.warning(
+        "Finest: did not switch %s %s as scheduled, because it was not available",
+        task["target_entity_id"],
+        task["action"],
+    )
+    tell = hass.data.get(DOMAIN, {}).get(GAVE_UP_KEY)
+    if tell is None:
+        return
+    try:
+        await tell(hass, task)
+    except Exception:  # noqa: BLE001 - never let a timer callback crash
+        _LOGGER.exception("Finest: could not say that a timer did not run")
+
+
+#: The furthest a timer may reach: one full timer after the opposite one.
+MAX_AHEAD_SECONDS = 2 * MAX_DELAY_SECONDS
 
 
 async def set_task(
@@ -308,6 +396,10 @@ async def set_task(
             starts_after = "off" if norm_action == "on" else "on"
             base = other_fire
     fire_at = base + timedelta(seconds=delay_seconds)
+    if fire_at - now > timedelta(seconds=MAX_AHEAD_SECONDS):
+        # Each timer starts where the opposite one ends, so setting them in
+        # turn moved the end a day further every time (INTF-19).
+        raise ValueError("A timer can run out at most two days from now.")
     key = task_key(entity_id, norm_action)
     task = {
         "id": key,
@@ -375,7 +467,7 @@ async def async_arm_all(hass) -> None:
     tasks.clear()
 
     now = dt_util.utcnow()
-    to_fire: list[dict] = []
+    too_late: list[dict] = []
     dirty = False
     if isinstance(stored, dict):
         for key, task in stored.items():
@@ -402,25 +494,27 @@ async def async_arm_all(hass) -> None:
             if starts_after is not None:
                 normalized["starts_after"] = starts_after
             canonical_key = normalized["id"]
-            if fire_at <= now:
-                if now - fire_at <= OVERDUE_GRACE:
-                    to_fire.append(normalized)
+            if now - fire_at > _grace(entity_id, norm_action):
+                too_late.append(normalized)
                 dirty = True
                 continue
             tasks[canonical_key] = normalized
-            arm(hass, normalized)
+            if fire_at <= now:
+                # Due while Home Assistant was off. Most devices are not there
+                # yet: look for this one until its time is over.
+                _retry(hass, canonical_key)
+            else:
+                arm(hass, normalized)
 
     if dirty:
         await _persist(hass)
 
-    for task in to_fire:
-        state = hass.states.get(task["target_entity_id"])
-        if state is None or state.state == "unavailable":
-            continue
-        await _guarded_call(hass, task, late=True)
+    if too_late:
+        async def _tell() -> None:
+            for task in too_late:
+                await _give_up(hass, task)
 
-    if to_fire:
-        _notify(hass)
+        _when_started(hass, _tell)
 
 
 def async_cancel_all(hass) -> None:

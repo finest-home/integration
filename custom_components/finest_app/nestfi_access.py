@@ -320,14 +320,22 @@ def read_nestfi(global_entry: dict | None) -> dict[str, Any]:
     }
 
 
-def checklist(nestfi: dict[str, Any]) -> list[dict[str, str]]:
+def checklist(nestfi: dict[str, Any], *, installation: bool = True) -> list[dict[str, str]]:
     """Operator checklist for nestfi bring-up.
 
     Provisioning itself (the core and its DNS records) is fully automatic now —
     the account service brokers it on the home's first stats report;
     there is no manual/CLI provisioning
     step to run.
+
+    Only an installation has these steps (its Traefik add-on, the installer's
+    ``i-`` record, the installer's access core). An own home
+    (``installation=False``, install_mode.is_appliance false) gets an empty
+    list: none of them is true for it, and the owner's remote access is
+    chosen on the Finest Remote card instead. The app does not read the list.
     """
+    if not installation:
+        return []
     return [
         {
             "id": "cloud",

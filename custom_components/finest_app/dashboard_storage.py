@@ -38,6 +38,10 @@ _DASHBOARD_LAYOUT_SYNC_KEYS = frozenset({"dashboardSyncGroupId"})
 _DASHBOARD_LAYOUT_ROOT_KEYS = frozenset(
     {
         "themeIndex",
+        # The accent (Theme settings' palette): this device's own, like its
+        # theme. It was missing here, so the slot copy was dropped on save and
+        # the flat copy became one palette for the whole household.
+        "paletteId",
         "homeAreaOrder",
         "homeAreaIcons",
         "deviceTypeOrder",
@@ -63,6 +67,11 @@ _DASHBOARD_LAYOUT_ROOT_KEYS = frozenset(
         # Section order per tab, for tabs beyond the two that have their own
         # key above. Shared, like every other arrangement of the shared grid.
         "customSectionOrderByTab",
+        # Their names and icons, and each tab's sorting: the app has always
+        # sent them, and they were dropped here, so they stayed on one device.
+        "customSectionTitlesByTab",
+        "customSectionIconsByTab",
+        "sortModeByTab",
         # Which tabs this install shows, in order, with their icons.
         "tabs",
         # The tablet panel's tab order, hidden tabs and per-tab card layouts
@@ -76,7 +85,7 @@ _DASHBOARD_LAYOUT_ROOT_KEYS = frozenset(
 # with a sync group. Which tabs a phone shows is its own business, the same way
 # its theme is; the grids those tabs point at are shared. A tablet panel is
 # arranged for the wall it hangs on, so it is the device's too.
-PER_DEVICE_LAYOUT_KEYS = frozenset({"themeIndex", "tabs", "tabletPanel"})
+PER_DEVICE_LAYOUT_KEYS = frozenset({"themeIndex", "paletteId", "tabs", "tabletPanel"})
 
 _LAYOUT_DEBUG_KEYS = frozenset({"layoutDebugSavedAt", "layoutDebugLabel"})
 

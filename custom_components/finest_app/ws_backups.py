@@ -98,6 +98,29 @@ async def ws_list_config_backups(hass, connection, msg):
         connection.send_error(msg["id"], "forbidden", "Only an administrator can do this.")
         return
     backups, settings = await fbackup.async_list_config_backups(hass)
+    connection.send_result(
+        msg["id"],
+        {
+            "backups": backups,
+            "settings": settings,
+            "scopes": [
+                {"id": scope, "label": fbackup.SCOPE_LABELS[scope]}
+                for scope in sorted(fbackup.VALID_SCOPES)
+            ],
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "finest_app/get_config_backup_cloud_policy"}
+)
+@websocket_api.async_response
+async def ws_get_config_backup_cloud_policy(hass, connection, msg):
+    """Whether Finest takes a copy. Asked on its own: it waits for the cloud,
+    and the panel's form stood on made-up values until it answered (GAPS-4)."""
+    if not _require_ha_admin(connection):
+        connection.send_error(msg["id"], "forbidden", "Only an administrator can do this.")
+        return
     cloud_policy = {
         "stats_configured": False,
         "upload_allowed": None,
@@ -117,18 +140,7 @@ async def ws_list_config_backups(hass, connection, msg):
                 cloud_policy["upload_allowed"] = bool(policy.get("upload_allowed"))
     except Exception:
         pass
-    connection.send_result(
-        msg["id"],
-        {
-            "backups": backups,
-            "settings": settings,
-            "cloud_policy": cloud_policy,
-            "scopes": [
-                {"id": scope, "label": fbackup.SCOPE_LABELS[scope]}
-                for scope in sorted(fbackup.VALID_SCOPES)
-            ],
-        },
-    )
+    connection.send_result(msg["id"], {"cloud_policy": cloud_policy})
 
 
 @websocket_api.websocket_command(

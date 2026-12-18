@@ -26,25 +26,28 @@ DEFAULT_ANDROID_PACKAGE = "com.finest.home.app"
 
 # Production signing fingerprints of the Finest Android app, built in so every
 # home trusts the same store build: Finest installations and own homes
-# (installed through HACS, where no installer tools are shown) alike. It is
-# empty because the app is not on Google Play yet. After the first Play upload
-# (launch checklist item 27), add the Play app-signing certificate's SHA-256
-# from Play Console (Setup, App integrity) and the upload certificate's SHA-256
-# here, and add the same two to the apex assetlinks.json (compose
-# nestfi-wellknown). Both lists must agree or Android sign-in fails.
-DEFAULT_ANDROID_SHA256_CERTS: list[str] = []
+# (installed through HACS, where no installer tools are shown) alike. Play signs
+# the app with three keys ("quantum-ready" signing), and Google asks for all
+# three to be registered. The apex assetlinks.json (compose nestfi-wellknown)
+# lists the same three. Both lists must agree or Android sign-in fails.
+DEFAULT_ANDROID_SHA256_CERTS: list[str] = [
+    # Current classical key, used with the post-quantum one on Android 17+.
+    "EE:91:66:62:97:C8:84:A2:0F:85:AC:EB:A4:08:C4:65:6C:75:C5:3B:9A:F1:D6:EE:20:B3:DC:22:50:ED:DF:39",
+    # Current post-quantum key, Android 17+.
+    "3F:A0:37:B1:3B:BF:3E:00:D4:46:43:E7:BB:98:4B:65:B7:93:E4:DA:B1:36:93:A4:D0:B7:2D:18:D2:FE:A5:7D",
+    # Original classical key, which older Android versions check.
+    "6F:0E:F2:D1:F9:93:B1:50:1A:5F:A5:EE:8C:48:3A:A5:B2:41:5C:55:C5:31:A8:88:F1:77:75:DA:B4:3F:E8:B1",
+]
 
-# Debug signing keys, so debug builds can be tested against a home. They are
-# public knowledge (anyone with the app source has the shared one), so they are
-# trusted only while ``include_debug_android_certs`` is on, a Home Assistant
+# The debug signing key, so debug builds can be tested against a home. It is
+# shared by everyone who works on the app, so it is trusted
+# only while ``include_debug_android_certs`` is on, a Home Assistant
 # admin setting for development homes. Never enable it on a production home:
 # the apex assetlinks list is the second gate, and a debug build would then
-# pass both. Same two fingerprints as the apex assetlinks.json lists.
+# pass both. The apex assetlinks.json lists it too.
 DEBUG_ANDROID_SHA256_CERTS = [
     # Shared debug keystore (app android/app/debug-keystore.jks).
     "68:3B:DB:D5:DE:53:61:8F:C2:A7:5A:57:BD:03:18:D6:9B:15:5A:7A:CB:C4:F7:4C:BA:97:85:89:27:E1:DB:3A",
-    # Legacy HQ debug keystore (older debug installs).
-    "A2:E3:F1:6E:13:22:4E:23:5F:47:99:5D:84:21:4E:63:5E:AB:46:50:DC:88:20:5B:DD:FA:00:B9:28:FD:20:FC",
 ]
 
 

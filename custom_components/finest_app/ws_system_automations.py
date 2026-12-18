@@ -83,6 +83,10 @@ async def ws_list_system_automations(hass, connection, msg):
         vol.Required("definition_id"): str,
         vol.Required("instance"): dict,
         vol.Optional("enabled"): bool,
+        # The instance the editor was opened on: only the difference is saved.
+        vol.Optional("base"): dict,
+        # "Add": a name already in use is refused instead of replacing it.
+        vol.Optional("create"): bool,
     }
 )
 @websocket_api.async_response
@@ -96,6 +100,8 @@ async def ws_upsert_system_automation(hass, connection, msg):
             msg["definition_id"],
             dict(msg.get("instance") or {}),
             enabled=msg.get("enabled"),
+            base=msg.get("base"),
+            create=bool(msg.get("create")),
         )
     except ValueError as exc:
         connection.send_error(msg["id"], "invalid_request", str(exc))
@@ -316,12 +322,13 @@ async def ws_calibrate_appliance_power(hass, connection, msg):
 async def ws_list_system_automation_settings(hass, connection, msg):
     """Household-owned settings for every configured system automation."""
     username = msg["username"]
-    _, code, err = await _authorize_session_user_or_error(
+    ws_user, code, err = await _authorize_session_user_or_error(
         hass, connection, msg, username
     )
     if code:
         connection.send_error(msg["id"], code, err)
         return
+    _, not_owner, _err = await _authorize_owner_or_error(hass, connection, msg, username)
 
     rows: list[dict[str, Any]] = []
     for row in sysauto.list_wire_rows(hass):
@@ -330,6 +337,10 @@ async def ws_list_system_automation_settings(hass, connection, msg):
             continue
         instance = definition_.parse_instance(row["instance"])
         if instance is None:
+            continue
+        if not await _may_read_settings(
+            hass, ws_user, row["definition_id"], row["slug"], owner=not not_owner
+        ):
             continue
         rows.append(
             {
@@ -550,14 +561,14 @@ async def async_doorbell_ring_reaches_session(hass, user, slug: str) -> bool:
         _async_expand_target_usernames,
         _push_username_matches_targets,
     )
-    from .ws_common import _session_identity_candidates  # noqa: PLC0415
+    from .ws_auth import _session_own_names  # noqa: PLC0415
 
     targets = await _async_expand_target_usernames(
         hass, config.get("target_usernames") or []
     )
     return bool(targets) and any(
         _push_username_matches_targets(name, targets)
-        for name in _session_identity_candidates(user)
+        for name in await _session_own_names(hass, user)
     )
 
 
@@ -609,7 +620,7 @@ async def ws_confirm_doorbell(hass, connection, msg):
         hass,
         msg["slug"],
         str(msg.get("ring_id") or ""),
-        by=_display_name(ws_user),
+        by=await _display_name(hass, ws_user),
     )
     connection.send_result(
         msg["id"],
@@ -651,7 +662,7 @@ async def ws_unlock_doorbell(hass, connection, msg):
         connection.send_error(msg["id"], "permission_denied", _UNLOCK_REFUSED)
         return
     opened = await dbrt.async_unlock_now(
-        hass, msg["slug"], by=_display_name(ws_user)
+        hass, msg["slug"], by=await _display_name(hass, ws_user)
     )
     connection.send_result(
         msg["id"], {"status": "success", "opened": opened}
@@ -811,9 +822,77 @@ async def ws_test_doorbell_ring(hass, connection, msg):
     )
 
 
-def _display_name(user) -> str:
-    """Who to write in the doorbell history: the HA user's display name."""
-    return str(getattr(user, "name", "") or "").strip()
+async def _display_name(hass, user) -> str:
+    """Who to write in the doorbell history: the name the owner knows them by.
+
+    Home Assistant lets everyone rename themselves, and the history then said
+    somebody else opened the door (INTA-11). A member's name in Finest is the
+    owner's to set (SEC-38); a login without one keeps Home Assistant's.
+    """
+    from .ws_auth import (  # noqa: PLC0415
+        _find_slot_storage_key_for_session,
+        _get_user_entry,
+        _load_config_store,
+    )
+
+    name = str(getattr(user, "name", "") or "").strip()
+    try:
+        data = await _load_config_store(hass)
+        key = _find_slot_storage_key_for_session(hass, data, user)
+        entry = _get_user_entry(data, key) if key else None
+    except Exception:  # noqa: BLE001 - a name in a history must not keep a door shut
+        return name
+    if isinstance(entry, dict):
+        return str(entry.get("display_name") or "").strip() or name
+    return name
+
+
+async def assert_member_scene_entities(hass, user, entities: Any) -> None:
+    """Raise ValueError for what a member's scene may not hold (INTF-13).
+
+    An automation applies a scene as nobody, so the checks on who is asking do
+    not run: a resident without the door armed it for the next caller, and any
+    member switched a Finest automation off, each time the owner's automation
+    used their scene.
+    """
+    if not isinstance(entities, dict):
+        return
+    for raw in entities:
+        eid = str(raw or "").strip().lower()
+        if eid.startswith("automation."):
+            raise ValueError("Only an owner can put an automation in a scene.")
+        doorbell = _doorbell_for_pre_arm(hass, eid)
+        if doorbell is not None and not await _doorbell_unlock_allowed(hass, user, doorbell):
+            raise ValueError(_UNLOCK_REFUSED)
+
+
+async def _may_read_settings(hass, user, definition_id: str, slug: str, *, owner: bool) -> bool:
+    """Whether a member is told a Finest automation's household settings.
+
+    They say at what times ringing the bell opens the door by itself. Owners
+    and co-owners read all; a guest none; a resident all but the doorbell's,
+    which are for those who may open that door (INTF-10)."""
+    if owner:
+        return True
+    from . import permissions as fperm  # noqa: PLC0415
+    from .ws_auth import (  # noqa: PLC0415
+        _find_slot_storage_key_for_session,
+        _get_user_entry,
+        _load_config_store,
+    )
+
+    if await fperm.async_user_is_inactive(hass, user):
+        return False
+    data = await _load_config_store(hass)
+    key = _find_slot_storage_key_for_session(hass, data, user)
+    entry = _get_user_entry(data, key) if key else None
+    if isinstance(entry, dict) and entry.get("user_type") == "guest":
+        return False
+    if definition_id == sysauto.DEFINITION_DOORBELL:
+        return await _doorbell_unlock_allowed(
+            hass, user, sysauto.doorbell_instance(hass, slug)
+        )
+    return True
 
 
 @websocket_api.websocket_command(

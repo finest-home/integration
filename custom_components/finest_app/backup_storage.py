@@ -17,6 +17,7 @@ from . import automation_notification_storage as fnotif
 from . import config_storage as fcfg
 from . import dashboard_storage as fds
 from . import entity_photos_storage as feps
+from . import passkey_auth as pkauth
 from . import scheduled_toggle_storage as ftoggles
 from . import sync_group_storage as fsg
 
@@ -257,10 +258,15 @@ def _read_json_file_sync(path: Path) -> dict | None:
 
 
 def _write_json_file_sync(path: Path, data: dict) -> None:
+    """Whole or not at all, and readable by Home Assistant's user only: a cut
+    during the write lost the list of backups and their settings (INTU-4)."""
+    from homeassistant.util.file import write_utf8_file_atomic  # noqa: PLC0415
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    write_utf8_file_atomic(
+        str(path),
         json.dumps(data, indent=2, sort_keys=True, default=str) + "\n",
-        encoding="utf-8",
+        private=True,
     )
 
 
@@ -280,9 +286,35 @@ async def _async_delete_file(hass, path: Path) -> None:
     await hass.async_add_executor_job(_delete)
 
 
+def _manifest_from_snapshots_sync(hass) -> dict:
+    """The list again, from the backups that are there. Their settings are gone."""
+    manifest = _default_manifest()
+    folder = _backups_root(hass) / SNAPSHOTS_DIR
+    if not folder.is_dir():
+        return manifest
+    rows = []
+    for path in folder.glob("*.json"):
+        created = datetime.fromtimestamp(path.stat().st_mtime)
+        # No hash: the next daily backup is made instead of skipped as unchanged.
+        rows.append({"id": path.stem, "created_at": created.isoformat(timespec="seconds"), "full_hash": ""})
+    rows.sort(key=lambda row: row["created_at"], reverse=True)
+    for row in rows:
+        kind = "manual_entries" if row["id"].startswith("manual-") else "automated_entries"
+        manifest[kind].append(row)
+    if rows and _manifest_path(hass).is_file():
+        _LOGGER.warning(
+            "Finest backup: the list of backups could not be read and was made "
+            "again from the %d backups on disk. Check the backup settings",
+            len(rows),
+        )
+    return manifest
+
+
 async def _async_load_manifest(hass) -> dict:
     raw = await _async_read_json_file(hass, _manifest_path(hass))
-    return _normalize_manifest(raw if isinstance(raw, dict) else {})
+    if not isinstance(raw, dict):
+        return await hass.async_add_executor_job(_manifest_from_snapshots_sync, hass)
+    return _normalize_manifest(raw)
 
 
 async def _async_save_manifest(hass, manifest: dict) -> None:
@@ -910,7 +942,144 @@ def _merge_invite_profile_slice(current: dict | None, backup_slice: dict | None)
     return base
 
 
+#: What decides who may sign in and what they may do. A restore leaves these as
+#: they are now for everyone who is still here.
+_ACCESS_PROFILE_KEYS = (
+    "user_type",
+    "permissions_mode",
+    "allowed_domains",
+    "allowed_entity_ids",
+    "allowed_area_ids",
+    "feature_permissions",
+    "local_access_only",
+    "revoked",
+    "account_on_hold",
+    "hold_reason",
+    "expiry_hold_started_at",
+    "is_indefinite_lifetime",
+    "lifetime_unit",
+    "lifetime_value",
+    "expires_at",
+)
+#: Sign-in codes: never from a backup, whoever they were for.
+_SIGN_IN_CODE_KEYS = (
+    pkauth.ENROLLMENT_TICKETS_KEY,
+    "qr_max_uses",
+    "qr_uses_remaining",
+    "qr_expires_at",
+    "qr_pin_salt",
+    "qr_pin_verifier",
+)
+
+
+def _profiles(stores: dict[str, Any]) -> dict[str, dict]:
+    return {
+        key: value
+        for key, value in stores.items()
+        if _USER_PROFILE_STORE_RE.match(str(key)) and isinstance(value, dict)
+    }
+
+
+def _is_the_same_home(current: dict[str, Any], backup: dict[str, Any]) -> bool:
+    """Whether the home has been running since the backup, or was set up again.
+
+    A member's row keeps the moment it was made. Set up again after a failed
+    disk, the home has none from the backup, and the restore is there to bring
+    the people back, passkeys included.
+    """
+    now, then = _profiles(current), _profiles(backup)
+    return any(
+        now[key].get("created_at") == then[key].get("created_at")
+        for key in now.keys() & then.keys()
+    )
+
+
+def _keep_current_access(
+    target: dict[str, Any], current: dict[str, Any], backup: dict[str, Any]
+) -> None:
+    """Keep who may sign in, and what they may do, as it is now (SEC-76).
+
+    A backup holds whole member rows. Copied back, they returned a passkey the
+    owner had removed, lifted a pause, and made a former co-owner one again. Now:
+    someone who is still here keeps today's access and today's passkeys;
+    someone removed since comes back as ended and without passkeys, for
+    the owner to give access back.
+    """
+    now = _profiles(current)
+    for profile in _profiles(target).values():
+        for key in _SIGN_IN_CODE_KEYS:
+            profile.pop(key, None)
+    if not _is_the_same_home(current, backup):
+        return
+    for store_key, profile in _profiles(target).items():
+        mine = now.get(store_key)
+        if mine is None:
+            profile[pkauth.PASSKEYS_KEY] = []
+            profile["revoked"] = True
+            continue
+        for key in _ACCESS_PROFILE_KEYS:
+            if key in mine:
+                profile[key] = copy.deepcopy(mine[key])
+            else:
+                profile.pop(key, None)
+        profile[pkauth.PASSKEYS_KEY] = copy.deepcopy(mine.get(pkauth.PASSKEYS_KEY) or [])
+        if mine.get(pkauth.ENROLLMENT_TICKETS_KEY):
+            profile[pkauth.ENROLLMENT_TICKETS_KEY] = copy.deepcopy(
+                mine[pkauth.ENROLLMENT_TICKETS_KEY]
+            )
+    # Somebody invited since the backup is not in it. Restoring it removed them.
+    for store_key, value in current.items():
+        if store_key not in target and (
+            store_key in now
+            or (
+                _USER_DASHBOARD_STORE_RE.match(str(store_key))
+                and store_key.rsplit("/", 1)[0] + "/profile" in now
+            )
+        ):
+            target[store_key] = copy.deepcopy(value)
+    for store_key, mine in now.items():
+        if store_key not in _profiles(backup) and isinstance(target.get(store_key), dict):
+            # The invites scope keeps the row and takes its access away.
+            target[store_key] = copy.deepcopy(mine)
+    config = target.get(fcfg.STORAGE_KEY_CONFIG)
+    mine_config = current.get(fcfg.STORAGE_KEY_CONFIG)
+    if isinstance(config, dict) and isinstance(mine_config, dict):
+        restored = config.get("__global__")
+        mine_global = mine_config.get("__global__")
+        if isinstance(restored, dict) and isinstance(mine_global, dict):
+            for key in ("owner_usernames", "co_owner_usernames"):
+                if key in mine_global:
+                    restored[key] = copy.deepcopy(mine_global[key])
+                else:
+                    restored.pop(key, None)
+            # Which rows are loaded at all: everybody in either list whose row
+            # is there after the restore.
+            listed = [
+                *(restored.get(fcfg.CONF_USER_STORAGE_KEYS) or []),
+                *(mine_global.get(fcfg.CONF_USER_STORAGE_KEYS) or []),
+            ]
+            here = {str(k).lower() for k in _profiles(target)}
+            keys = {
+                un
+                for un in (fcfg.norm_username(str(k or "")) for k in listed)
+                if un
+                and (
+                    fcfg.user_profile_store_key(un).lower() in here
+                    or fcfg.legacy_user_profile_store_key(un).lower() in here
+                )
+            }
+            if keys:
+                restored[fcfg.CONF_USER_STORAGE_KEYS] = sorted(keys)
+
+
 def _apply_scope_to_current(current: dict[str, Any], backup: dict[str, Any], scope: str) -> dict[str, Any]:
+    """The stores after restoring ``scope`` of ``backup`` over ``current``."""
+    target = _restored_stores(current, backup, scope)
+    _keep_current_access(target, current, backup)
+    return target
+
+
+def _restored_stores(current: dict[str, Any], backup: dict[str, Any], scope: str) -> dict[str, Any]:
     merged = copy.deepcopy(current)
     backup_view = _scope_view(backup, scope)
 
@@ -1211,6 +1380,9 @@ async def async_restore_scoped_config(hass, backup_id: str, scope: str) -> bool:
         await _write_store(hass, store_key, target_view[store_key])
 
     invalidate_split_store_cache(hass)
+    # Kept in memory: the next save of one setting would write the rest back as
+    # it was before the restore.
+    await fnotif.async_load(hass)
     return True
 
 

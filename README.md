@@ -32,7 +32,7 @@ When the Marketplace shows an update for Finest, install it and restart Home Ass
 
 ## Who can do what
 
-Everyone you invite gets their own Home Assistant user. Finest decides what the app shows each person and which Finest actions they may take (opening the door, skipping the alarm, changing settings), and enforces those on the server.
+Everyone you invite gets their own Home Assistant user. Finest decides what the app shows each person and which Finest actions they may take (skipping the alarm, the family calendar, changing settings), and enforces those on the server. Opening a doorbell's door is not a separate permission: it works for someone when the doorbell or its lock is among their devices.
 
 Someone you limit to chosen devices (kinds of device, rooms or single devices) gets a Home Assistant group of their own ("Finest: Jelena"), so Home Assistant itself holds them to it: they can see the rest of the home but not control it, from the app, from other software or by voice, and the logbook shows their name for what they do. Rooms count the devices placed in them. If Home Assistant doesn't accept that group, Finest makes them read-only instead and the People tab says so. New residents start with Everything, guests limited. Two exceptions: a Home Assistant administrator keeps their rights, so only the app limits them; and Home Assistant does not check actions that name no device, such as sending a notification or running a `shell_command`. People with Everything, owners and co-owners are regular users who can control every device.
 

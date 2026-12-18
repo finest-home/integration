@@ -484,11 +484,9 @@ async def _load_block(hass: HomeAssistant) -> dict[str, Any]:
 
 
 async def _save_block(hass: HomeAssistant, block: dict[str, Any]) -> None:
-    store = fcfg.get_store(hass, _DOMAIN, fcfg.STORAGE_KEY_CONFIG)
-    raw = await store.async_load()
-    global_entry = fcfg.get_global_entry(raw if isinstance(raw, dict) else {})
-    global_entry[CONF_CAMERA_RELAY] = block
-    await fcfg.save_global_only(hass, _DOMAIN, global_entry)
+    await fcfg.edit_global(
+        hass, _DOMAIN, lambda entry: entry.update({CONF_CAMERA_RELAY: block})
+    )
 
 
 def default_mode(hass: HomeAssistant, coturn_enabled: bool) -> str:
@@ -564,9 +562,29 @@ async def async_set_ha_cloud_relay(hass: HomeAssistant, enabled: bool) -> bool:
     return True
 
 
+def _finest_remote_proxy(hass: HomeAssistant) -> bool:
+    try:
+        from . import remote_tunnel  # noqa: PLC0415
+
+        return remote_tunnel.installation_proxy_mode(hass)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _finest_remote_off(hass: HomeAssistant) -> bool:
+    try:
+        from . import remote_tunnel  # noqa: PLC0415
+
+        return remote_tunnel.installation_remote_off(hass)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def async_public_view(hass: HomeAssistant) -> dict[str, Any]:
     current = await async_get(hass)
     own = current["own"]
+    proxy = _finest_remote_proxy(hass)
+    remote_off = _finest_remote_off(hass)
     return {
         "mode": current["mode"],
         "own": {
@@ -577,6 +595,14 @@ async def async_public_view(hass: HomeAssistant) -> dict[str, Any]:
             "password_set": bool(own["password"]),
         },
         "installation": finstall.is_appliance(hass),
+        # An installation reached through Finest Remote has no public address:
+        # its own relay (auto) works at home but not away from it.
+        "finest_remote_proxy": proxy,
+        # Off: Finest provides no remote access, so the installation's own
+        # relay (its Finest t- name) is not reachable away from home either;
+        # the owner's own remote access to Home Assistant is not affected.
+        "finest_remote_off": remote_off,
+        "relay_reachable_away": not ((proxy or remote_off) and current["mode"] == MODE_AUTO),
         "addon_supported": addon_supported(hass),
         "addon": await _addon_view(hass, current),
         "finest_service": fcloud.has_service(hass, fcloud.TURN),

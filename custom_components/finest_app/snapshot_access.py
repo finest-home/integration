@@ -351,6 +351,20 @@ def _image_bases(hass) -> list[str]:
     return out
 
 
+async def async_push_home_fields(hass) -> dict[str, Any]:
+    """Which home a push came from, for a phone that belongs to several.
+
+    The key scope is the id a phone already keeps on the home's row
+    (``register_snapshot_device_key``), so the app opens the right home's alarm
+    or ring. An empty answer never holds a push back.
+    """
+    try:
+        return {PUSH_KEY_SCOPE_KEY: await async_scope(hass)}
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("Finest snapshot: no key scope for the push", exc_info=True)
+        return {}
+
+
 async def async_push_image_fields(hass, token: str) -> dict[str, Any]:
     """The picture's keys for a push carrying snapshot ``token``.
 
@@ -368,8 +382,5 @@ async def async_push_image_fields(hass, token: str) -> dict[str, Any]:
     bases = _image_bases(hass)
     if bases:
         fields[PUSH_IMAGE_BASES_KEY] = bases
-    try:
-        fields[PUSH_KEY_SCOPE_KEY] = await async_scope(hass)
-    except Exception:  # noqa: BLE001 - a push without a picture beats no push
-        _LOGGER.debug("Finest snapshot: no key scope for the push", exc_info=True)
+    fields.update(await async_push_home_fields(hass))
     return fields

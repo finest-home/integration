@@ -74,6 +74,11 @@ def persist_resident_slot_fields(entry: dict, *, touch_updated_at: bool = True) 
     changed = False
     defaults = privileged_profile_defaults()
     for key, value in defaults.items():
+        if key in ("revoked", "account_on_hold") and key in entry:
+            # A pause or an ended access is lifted by the owner, in the command
+            # for it. This runs whenever a co-owner's app asks for its settings
+            # and on every save of the panel's Home tab: it lifted both (SEC-75).
+            continue
         if entry.get(key) != value:
             entry[key] = value
             changed = True

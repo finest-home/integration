@@ -421,6 +421,8 @@ async def async_setup_alarm_engine(hass) -> None:
         if not created:
             return
     await async_sync_code_mode_change(hass)
+    await _async_rearm_after_siren_once(hass)
+    async_keep_arm_state(hass)
     entity_id = alarm_entity_id(hass)
     if entity_id:
         await _async_provision_triggered_notification(hass, entity_id)
@@ -446,14 +448,122 @@ async def _async_provisioned(hass, existing: set[str]) -> set[str]:
     return set(existing)
 
 
-async def _async_mark_provisioned(hass, definition_ids: set[str]) -> None:
-    from . import config_storage as fcfg
+#: In the global config: the option below was set once. A key of its own, as a
+#: home without CONF_ALARM_PROVISIONED still has to read as one from before it.
+CONF_REARM_AFTER_SIREN_SET = "alarm_rearm_after_siren_set"
 
+
+async def _async_rearm_after_siren_once(hass) -> None:
+    """Back to armed when the siren time ends, whatever is still open (INTF-3).
+
+    Alarmo arms again after the siren unless a sensor is still open, and then
+    disarms: a burglar who left the window open left a house with no alarm.
+    ``ignore_blocking_sensors_after_trigger`` is Alarmo's own option for it.
+    Set once, so an administrator who turns it off in Alarmo keeps it off.
+    """
+    from . import config_storage as fcfg  # noqa: PLC0415
+
+    coordinator = _coordinator(hass)
+    if coordinator is None:
+        return
     store = fcfg.get_store(hass, DOMAIN, fcfg.STORAGE_KEY_CONFIG)
     raw = await store.async_load()
     global_entry = fcfg.get_global_entry(raw if isinstance(raw, dict) else {})
-    global_entry[CONF_ALARM_PROVISIONED] = sorted(definition_ids)
-    await fcfg.save_global_only(hass, DOMAIN, global_entry)
+    if global_entry.get(CONF_REARM_AFTER_SIREN_SET):
+        return
+    config = coordinator.store.async_get_config() or {}
+    if not config.get("ignore_blocking_sensors_after_trigger"):
+        await coordinator.async_update_config(
+            {"ignore_blocking_sensors_after_trigger": True}
+        )
+    await fcfg.edit_global(
+        hass, DOMAIN, lambda entry: entry.update({CONF_REARM_AFTER_SIREN_SET: True})
+    )
+
+
+#: hass.data[DOMAIN]: the listener below, and the last state per Alarmo area.
+DATA_KEEP_STATE_UNSUB = "alarm_keep_state_unsub"
+#: hass.data: read by the vendored panel when Home Assistant has no saved state
+#: for it (UPSTREAM.md, the sixth patch).
+DATA_LAST_STATES = "finest_app_alarm_last_states"
+
+
+def async_keep_arm_state(hass) -> None:
+    """Save the armed state when it changes, not only every fifteen minutes.
+
+    Home Assistant writes what entities restore from every 15 minutes and at a
+    clean stop. A power cut soon after arming brought the home back with the
+    state from before, disarmed, and told nobody (INTF-2).
+    """
+    root = hass.data.setdefault(DOMAIN, {})
+    if root.get(DATA_KEEP_STATE_UNSUB):
+        return
+    from homeassistant.const import EVENT_STATE_CHANGED  # noqa: PLC0415
+    from homeassistant.core import callback  # noqa: PLC0415
+    from homeassistant.helpers.restore_state import RestoreStateData  # noqa: PLC0415
+
+    async def _save() -> None:
+        try:
+            await RestoreStateData.async_save_persistent_states(hass)
+        except Exception:  # noqa: BLE001 - the regular save still runs
+            _LOGGER.exception("Finest alarm: could not save the armed state")
+
+    def _follow_restored_arming() -> None:
+        """Whoever waited for this arm is gone with the restart: if it fails at
+        the end of the delay, the owners hear it from here."""
+
+        async def _follow() -> None:
+            if not await async_arming_failed(hass):
+                return
+            from .alarm_code_guard import async_notify_owners  # noqa: PLC0415
+
+            await async_notify_owners(
+                hass,
+                alarm_entity_id(hass),
+                message=(
+                    "The alarm was not set. It was arming when Home Assistant "
+                    "restarted, and a sensor was open or not ready at the end."
+                ),
+                tag="finest_alarm_not_armed",
+            )
+
+        hass.async_create_background_task(_follow(), "finest alarm restored arming")
+
+    @callback
+    def _is_alarm(event_data) -> bool:
+        return str(event_data.get("entity_id") or "").startswith("alarm_control_panel.")
+
+    @callback
+    def _changed(event) -> None:
+        new, old = event.data.get("new_state"), event.data.get("old_state")
+        if new is None or new.state in ("unavailable", "unknown"):
+            return
+        if old is not None and old.state == new.state:
+            return
+        if new.state == "arming" and (old is None or old.state in ("unavailable", "unknown")):
+            _follow_restored_arming()
+        last = hass.data.setdefault(DATA_LAST_STATES, {})
+        for area_id, entity in ((_alarmo_data(hass) or {}).get("areas") or {}).items():
+            if getattr(entity, "entity_id", "") == new.entity_id:
+                last[area_id] = (new.state, new.attributes.get("arm_mode"))
+        hass.async_create_task(_save())
+
+    root[DATA_KEEP_STATE_UNSUB] = hass.bus.async_listen(
+        EVENT_STATE_CHANGED, _changed, event_filter=_is_alarm
+    )
+    if str(getattr(_alarm_entity(hass), "state", "") or "") == "arming":
+        # Alarmo came up before this listener did.
+        _follow_restored_arming()
+
+
+async def _async_mark_provisioned(hass, definition_ids: set[str]) -> None:
+    from . import config_storage as fcfg
+
+    await fcfg.edit_global(
+        hass,
+        DOMAIN,
+        lambda entry: entry.update({CONF_ALARM_PROVISIONED: sorted(definition_ids)}),
+    )
 
 
 async def _async_provision_triggered_notification(hass, entity_id: str) -> None:
@@ -624,6 +734,8 @@ async def async_arm(
     synchronous arm callback and shows as the state not leaving where it was
     — so the state after the call is the verdict.
     """
+    import asyncio  # noqa: PLC0415
+
     entity = _alarm_entity(hass)
     if entity is None:
         raise ValueError("The alarm engine is not available.")
@@ -638,8 +750,59 @@ async def async_arm(
     )
     if result is False:
         return False
-    state = str(getattr(entity, "state", "") or "")
-    return state == "arming" or state.startswith("armed")
+    # The mode asked for: a refused switch from Home to Away stays in Home,
+    # which also starts with "armed" and read as done (INTF-8). With more than
+    # one area the panel for all of them follows its areas a moment later.
+    for _ in range(10):
+        if str(getattr(entity, "state", "") or "") in ("arming", arm_mode):
+            return True
+        await asyncio.sleep(0)
+    return False
+
+
+#: Alarmo fires this when an arm fails, also at the end of the exit delay.
+EVENT_FAILED_TO_ARM = "alarmo_failed_to_arm"
+
+
+async def async_arming_failed(hass, *, timeout: float = 660.0) -> bool:
+    """After an arm that started an exit delay: True when it failed at the end.
+
+    An open sensor is allowed while the delay runs and refuses the arm when it
+    is over, long after :func:`async_arm` said yes. False when it armed, when
+    somebody disarmed in the meantime, or when nothing was said in time.
+    """
+    import asyncio  # noqa: PLC0415
+
+    from homeassistant.core import callback  # noqa: PLC0415
+
+    if str(getattr(_alarm_entity(hass), "state", "") or "") != "arming":
+        return False
+    failed = asyncio.Event()
+
+    # A plain function would be called from a worker thread.
+    @callback
+    def _failed(_event) -> None:
+        failed.set()
+
+    unsub = hass.bus.async_listen(EVENT_FAILED_TO_ARM, _failed)
+    try:
+        waited = 0.0
+        while waited < timeout:
+            try:
+                await asyncio.wait_for(failed.wait(), 1.0)
+                return True
+            except TimeoutError:
+                waited += 1.0
+            if str(getattr(_alarm_entity(hass), "state", "") or "") != "arming":
+                # The new state can show before the event has gone round.
+                try:
+                    await asyncio.wait_for(failed.wait(), 1.0)
+                except TimeoutError:
+                    return False
+                return True
+        return False
+    finally:
+        unsub()
 
 
 def _first_area_id(hass) -> str:
@@ -1043,6 +1206,50 @@ async def async_set_code_config(
     if flags:
         await coordinator.async_update_config(flags)
     _notify_alarmo_frontend(hass)
+
+
+async def async_check_code_change(
+    hass, *, current_code: str | None, forgot_code: bool, user_id: str
+) -> str:
+    """Why the PIN may not be changed or relaxed now, or "" (APPF-1).
+
+    An unlocked phone or a wall tablet signed in as the owner could take the PIN
+    away while the alarm was armed, and then disarm. Wrong codes count with the
+    ones typed on the panel (``alarm_code_guard``). Without the PIN it is changed
+    only while the alarm is off, when knowing it would gain nothing.
+    """
+    coordinator = _coordinator(hass)
+    if coordinator is None or _household_code_user(coordinator) is None:
+        return ""
+    entity_id = alarm_entity_id(hass)
+    if forgot_code:
+        state = hass.states.get(entity_id) if entity_id else None
+        return "" if getattr(state, "state", "") == "disarmed" else "alarm_not_disarmed"
+    code = str(current_code or "").strip()
+    if not code:
+        return "current_code_required"
+    guard = hass.data.get("finest_app_alarm_code_guard")
+    if guard is not None and not guard.begin(entity_id, user_id):
+        return "invalid_code"
+    user = None
+    try:
+        user = await coordinator.async_authenticate_user(code)
+    finally:
+        if guard is not None:
+            guard.finish(entity_id, user_id, user_found=bool(user))
+    return "" if user else "invalid_code"
+
+
+def code_change_relaxes(hass, msg: dict) -> bool:
+    """Whether ``alarm_set_config`` sets or removes the PIN, or stops asking for it."""
+    if "code" in msg or msg.get("clear_code"):
+        return True
+    coordinator = _coordinator(hass)
+    config = (coordinator.store.async_get_config() if coordinator else None) or {}
+    return any(
+        msg.get(key) is False and bool(config.get(key))
+        for key in ("code_arm_required", "code_disarm_required")
+    )
 
 
 def _code_mode_change_flag(config: dict, flags: dict) -> dict[str, bool]:

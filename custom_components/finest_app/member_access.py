@@ -495,6 +495,12 @@ async def async_sync_member_group(
     if user is None:
         user = await _ha_user_for_slot(hass, person_id, str(slot.get("username") or sk))
     privileged = slot_row_is_privileged(hass, data, sk, person_id)
+    if privileged and slot_is_inactive(slot) and not _row_is_main_owner(
+        hass, data, sk, person_id
+    ):
+        # A co-owner who is paused or ended is read-only like anyone else; the
+        # owner cannot be paused (SEC-75).
+        privileged = False
     marked = bool(entry.get(MARKER_KEY))
     status = await async_apply_member_group(
         hass,
@@ -789,6 +795,32 @@ def _session_is_owner_or_co_owner(hass, data: dict, user, person_id: str) -> boo
     )
 
 
+def _row_is_main_owner(hass, data: dict, storage_key: str, person_id: str) -> bool:
+    """Whether a row is the home's owner (not a co-owner)."""
+    sk = _norm_username(storage_key)
+    if sk in {_norm_username(u) for u in _owner_usernames_from_data(data, hass=hass)}:
+        return True
+    pid = str(person_id or "").strip().lower()
+    return pid.startswith("person.") and pid in {
+        str(p).strip().lower() for p in _main_owner_person_ids(data, hass=hass)
+    }
+
+
+def session_is_held_co_owner(hass, data: dict, user) -> bool:
+    """A co-owner whose access is paused or ended: no owner authority (SEC-75).
+
+    Pausing ends Finest's sessions and leaves the login; through any other
+    session they kept every owner command, lifting their own pause included.
+    """
+    storage_key = _find_slot_storage_key_for_session(hass, data, user)
+    entry = _get_user_entry(data, storage_key) if storage_key else None
+    if not isinstance(entry, dict) or not slot_is_inactive(entry):
+        return False
+    return not _row_is_main_owner(
+        hass, data, storage_key, _slot_person_id(hass, data, storage_key, entry)
+    )
+
+
 def session_scope(hass, data: dict, user) -> MemberScope:
     """Who this session is, for device control. Identity from the session only."""
     if user is None:
@@ -800,7 +832,9 @@ def session_scope(hass, data: dict, user) -> MemberScope:
     person_id = (
         _slot_person_id(hass, data, storage_key, entry) if isinstance(entry, dict) else ""
     )
-    if _session_is_owner_or_co_owner(hass, data, user, person_id):
+    if _session_is_owner_or_co_owner(
+        hass, data, user, person_id
+    ) and not session_is_held_co_owner(hass, data, user):
         return MemberScope(limited=False, reason="owner", storage_key=storage_key)
     if not isinstance(entry, dict):
         # Not a Finest member: whatever Home Assistant allows this user.

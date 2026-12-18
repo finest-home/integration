@@ -13,8 +13,8 @@ the app passes ``include_visible_people`` and gets the primaries of the people
 it may show, under the same rules as its people map:
 
 - the home's resident location sharing is on;
-- the person has not turned live location sharing off
-  (``share_self_live_location``);
+- the person has turned live location sharing on
+  (``share_self_live_location``; off until they do, since 1.7.6);
 - a guest sees only the people in their ``people_shown_on_map`` (or
   ``__all__``); residents and HA-native members see the household.
 
@@ -45,8 +45,9 @@ def visible_people_primary_map(
     """``person.* → primary`` the caller may see, always including themselves.
 
     [live_sharing_enabled] holds each person's resolved live-sharing flag
-    (absent means off: sharing is off until the person turns it on). The caller's own entry is returned even when empty,
-    the same shape the owner-less reply always had.
+    (absent means off: sharing is off until the person turns it on). The
+    caller's own entry is returned even when empty, the same shape the
+    owner-less reply always had.
     """
     me = _norm(caller_person_id)
     out: dict[str, str] = {}

@@ -61,11 +61,19 @@ async def ws_get_webrtc_turn_settings(hass, connection, msg):
     from . import lan_dns_check as flandns
     from . import nestfi_access as fnestfi
 
+    from . import remote_tunnel as fremote
+
     settings = await fwebrtc.get_from_global(hass)
     sync = await fwebrtc.sync_webrtc_fields_from_access(hass)
     settings = sync.get("settings") or settings
     coturn = await fwebrtc.get_coturn_addon_status(hass)
     access_ready = await fnestfi_addons.nestfi_access_is_ready(hass)
+    # Finest Remote on an installation: no public address, so the relay
+    # cannot be reached away from home and no port forward would help.
+    proxy_mode = fremote.installation_proxy_mode(hass)
+    # Off: Finest provides no remote access, so the relay's Finest name has
+    # no public address either; the owner's own remote access is theirs.
+    remote_off = fremote.installation_remote_off(hass)
     # The LAN DNS override is the one link in the local path that nothing
     # provisions and nothing verifies; a home missing it works over hairpin and
     # says nothing, which is how a remote app session ends up believing it is
@@ -76,6 +84,8 @@ async def ws_get_webrtc_turn_settings(hass, connection, msg):
         local_url=str(nest.get("local_url") or ""),
         lan_ip=str(settings.get("listening_ip") or ""),
         wan_ip=str(settings.get("external_ip") or nest.get("wan_ip") or ""),
+        proxy_mode=proxy_mode,
+        remote_off=remote_off,
     )
     connection.send_result(
         msg["id"],
@@ -84,12 +94,17 @@ async def ws_get_webrtc_turn_settings(hass, connection, msg):
             "coturn": coturn,
             "repository_url": fwebrtc.STORE_REPOSITORY_URL,
             "port_forwards_preview": fwebrtc.build_port_forward_checklist(settings)
-            if settings.get("listening_ip")
+            if settings.get("listening_ip") and not proxy_mode and not remote_off
             else [],
             "access_ready": access_ready,
             "can_configure_webrtc": access_ready,
             "derived_from_access": sync.get("derived") or {},
             "lan_dns": lan_dns,
+            "finest_remote_proxy": proxy_mode,
+            "finest_remote_off": remote_off,
+            # False: the relay has no public address while Finest Remote is
+            # on, nor while Finest provides no remote access (Off).
+            "relay_reachable_away": not (proxy_mode or remote_off),
         },
     )
 
@@ -185,10 +200,13 @@ async def ws_get_nestfi_access(hass, connection, msg):
     from . import nestfi_addons as fnestfi_addons
     from .config_flow import nestfi_options_snapshot
 
+    from . import remote_tunnel as fremote
+
     snap = nestfi_options_snapshot(_first_finest_options(hass))
     addons = await fnestfi_addons.get_nestfi_addons_status(hass)
     stored = await fnestfi_addons.read_traefik_stored_form(hass)
     access_ready = await fnestfi_addons.nestfi_access_is_ready(hass)
+    finest_remote = fremote.installation_summary(hass)
     form_defaults = {
         # Full (triple-SAN) list — this is what the cert should cover, shown
         # to the operator; not the same as the HTTP router's domain set.
@@ -207,6 +225,9 @@ async def ws_get_nestfi_access(hass, connection, msg):
             "form_defaults": form_defaults,
             "access_ready": access_ready,
             "can_start_traefik": access_ready,
+            # Read only, for installers: the switch is the owner's
+            # (remote_tunnel/ws.py). None on an own home.
+            "finest_remote": finest_remote,
         },
     )
 
@@ -298,6 +319,12 @@ async def async_apply_nestfi_access(
     )
 
     # Drive HA System → Network (+ mDNS TXT) so discovery stops advertising old hosts.
+    # Off (the owner's choice, remote_tunnel): Finest provides no remote
+    # access, so Home Assistant's external URL is the owner's and stays as
+    # it is; choosing Finest Direct or Finest Remote again sets the e- address.
+    from . import remote_tunnel as fremote
+
+    remote_off = fremote.installation_remote_off(hass)
     ha_network = {
         "ok": False,
         "internal_url": local,
@@ -309,13 +336,45 @@ async def async_apply_nestfi_access(
             str(getattr(hass.config, "internal_url", "") or ""),
             str(getattr(hass.config, "external_url", "") or ""),
         )
-        await hass.config.async_update(internal_url=local, external_url=remote)
+        if remote_off:
+            ha_network["external_url"] = before[1]
+            await hass.config.async_update(internal_url=local)
+        else:
+            await hass.config.async_update(internal_url=local, external_url=remote)
         ha_network["ok"] = True
-        if before != (str(local or ""), str(remote or "")):
+        if remote_off and before[0] != str(local or ""):
+            from . import ha_changes  # noqa: PLC0415
+
+            # Only the local URL; the record keeps the remote one Finest set
+            # and the owner's from before, for Finest Direct or Finest Remote again.
+            record = ha_changes.changes(hass).get(ha_changes.CHANGE_CORE_URLS)
+            await ha_changes.async_record_change(
+                hass,
+                ha_changes.CHANGE_CORE_URLS,
+                {
+                    **(record if isinstance(record, dict) else {}),
+                    "internal_url": local,
+                    "previous_internal_url": before[0],
+                },
+            )
+            ha_changes.log_entry(
+                hass,
+                f"Finest set Home Assistant's local URL to {local or '(none)'} (was "
+                f"{before[0] or '(none)'}), the installation's own address; its remote URL "
+                "stays the owner's while Finest provides no remote access",
+            )
+        elif not remote_off and before != (str(local or ""), str(remote or "")):
             # Often from the stats timer, with nobody watching: say it where
             # the owner looks, and keep it for Installer tools.
             from . import ha_changes  # noqa: PLC0415
+            from .remote_tunnel.manager import is_finest_remote_url
 
+            previous_external = before[1]
+            record = ha_changes.changes(hass).get(ha_changes.CHANGE_CORE_URLS)
+            if is_finest_remote_url(previous_external) and isinstance(record, dict):
+                # Finest's own address before (another core): keep the
+                # owner's from before Finest, which Off puts back.
+                previous_external = str(record.get("previous_external_url") or "")
             await ha_changes.async_record_change(
                 hass,
                 ha_changes.CHANGE_CORE_URLS,
@@ -323,7 +382,7 @@ async def async_apply_nestfi_access(
                     "internal_url": local,
                     "external_url": remote,
                     "previous_internal_url": before[0],
-                    "previous_external_url": before[1],
+                    "previous_external_url": previous_external,
                 },
             )
             ha_changes.log_entry(

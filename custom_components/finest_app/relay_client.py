@@ -135,14 +135,26 @@ def _backoffs(hass: HomeAssistant) -> dict[str, float]:
     return hass.data.setdefault(DOMAIN, {}).setdefault("relay_backoff", {})
 
 
-def collapse_id_for(data: dict[str, Any] | None) -> str | None:
-    """Replace, not stack: the relay collapses by this id, derived from the tag."""
+def collapse_id_for(data: dict[str, Any] | None, secret: str = "") -> str | None:
+    """Replace, not stack: the relay collapses by this id, derived from the tag.
+
+    ``secret`` is the home's own and never sent in the open. Without it the
+    relay could try likely tags ("finest_doorbell_front_door") and learn which
+    notification a push is (INTU-7).
+    """
     if not isinstance(data, dict):
         return None
     tag = data.get("tag")
     if isinstance(tag, str) and tag.strip():
-        return hashlib.sha256(tag.strip().encode("utf-8")).hexdigest()[:32]
+        return hashlib.sha256(f"{secret}\0{tag.strip()}".encode("utf-8")).hexdigest()[:32]
     return None
+
+
+async def _collapse_secret(hass: HomeAssistant) -> str:
+    """The home's picture key scope: it leaves the home only inside sealed pushes."""
+    from . import snapshot_access as fsnap  # noqa: PLC0415
+
+    return str((await fsnap.async_push_home_fields(hass)).get(fsnap.PUSH_KEY_SCOPE_KEY) or "")
 
 
 def _ttl_for(data: dict[str, Any] | None, kind: str, explicit: int | None) -> int:
@@ -306,7 +318,11 @@ async def async_send(
         "ttl": ttl_s,
         "enc": enc,
     }
-    cid = collapse_id if collapse_id is not None else collapse_id_for(data)
+    cid = (
+        collapse_id
+        if collapse_id is not None
+        else collapse_id_for(data, await _collapse_secret(hass))
+    )
     if cid:
         envelope["collapseId"] = cid
     aps = fpayload.build_public_aps(data, silent=kind == "background", home_id=fhomeid.home_id(identity))

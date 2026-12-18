@@ -353,7 +353,10 @@ async def scan_yaml_notifiable_automations(hass) -> list[dict[str, Any]]:
 
 async def list_merged_configs(hass) -> list[dict[str, Any]]:
     """Union of stored sidecar configs and YAML scan discoveries."""
-    await async_load(hass)
+    # What is in memory is what was saved last. Reading the file again here, as
+    # every signed-in phone could ask for, dropped a save made meanwhile (INTF-16).
+    if _MEM_KEY not in hass.data.get(DOMAIN, {}):
+        await async_load(hass)
     scanned = await scan_yaml_notifiable_automations(hass)
     by_key: dict[str, dict[str, Any]] = {}
 

@@ -49,6 +49,14 @@
     "nestfi_certificate_expired": {
       "title": "The home's security certificate has expired",
       "description": "The certificate the Finest app uses to reach this home expired {days} days ago, so the Finest app cannot connect. Last error: {error}. Finest keeps retrying on its own. Contact Finest support."
+    },
+    "finest_proxy_certificate": {
+      "title": "The certificate for this home's Finest address needs attention",
+      "description": "The certificate for this home's Finest address ({address}) {when}. Last error: {error}. Finest keeps trying on its own. Until it succeeds, the Finest app cannot reach this home through Finest Direct or Finest Remote; at home, on your Wi-Fi, it still connects. If this has not cleared within a day, contact Finest support."
+    },
+    "finest_proxy_acme_missing": {
+      "title": "Finest Direct and Finest Remote cannot get their certificate",
+      "description": "Finest Direct and Finest Remote need the Python packages acme and josepy to request this home's certificate, and this Home Assistant does not have them. Home Assistant OS and the Home Assistant container include them. On a Home Assistant Core install, add them to its Python environment (pip install acme josepy) and restart Home Assistant."
     }
   }
 }

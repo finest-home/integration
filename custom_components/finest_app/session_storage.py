@@ -73,6 +73,7 @@ from .ws_auth import (
     _owner_person_ids_from_data,
     _owner_usernames_from_data,
     _preferred_storage_key_for_username_identifier,
+    _session_own_names,
     _resolve_qr_urls,
     _resolved_person_entity_id_for_storage_row,
     _session_logins_for_owner_matching,
@@ -220,6 +221,9 @@ def _user_may_forge_token(data: dict, hass, storage_key: str, entry: dict | None
 async def _persist_config_store(hass, data: dict) -> None:
     await fcfg.persist_merged(hass, DOMAIN, data)
     try:
+        # As stored now: another save's changes are in there and not in ``data``.
+        if isinstance(data, fcfg.LoadedConfig):
+            data = await fcfg.load_merged(hass, DOMAIN)
         await _sync_invite_slot_people_groups(hass, data)
     except Exception:
         _LOGGER.debug(
@@ -360,10 +364,9 @@ _ANDROID_ORIGIN_WARNED: set[str] = set()
 def _warn_once_on_empty_android_origins(certs: list[str], rp_id: str) -> None:
     """Say so, loudly, when no Android build can possibly authenticate.
 
-    ``DEFAULT_ANDROID_SHA256_CERTS`` is empty until the Play certificates are
-    built in, so a home without debug certificates turned on accepts iOS and
-    rejects every Android device. Without
-    this the only symptom is users reporting that login "just fails", which is
+    The Play certificates are built in (``DEFAULT_ANDROID_SHA256_CERTS``), so
+    this is a safety net: with an empty list a home accepts iOS and rejects
+    every Android device. Without this the only symptom is users reporting that login "just fails", which is
     indistinguishable from a bad passkey.
     """
     if certs:
@@ -776,6 +779,13 @@ _GUEST_STORAGE_FIELDS = (
 )
 
 
+def _is_doorbell_door(entity_id: str) -> bool:
+    """A doorbell's ringing sensor, which stands for its door in a member's list."""
+    return entity_id.startswith("binary_sensor.finest_doorbell_") and entity_id.endswith(
+        "_ringing"
+    )
+
+
 def _normalize_guest_slot(
     slot_person_entity_id: str,
     raw: dict | None,
@@ -790,7 +800,8 @@ def _normalize_guest_slot(
     if not canon.startswith("person."):
         canon = str(slot_person_entity_id or "").strip().lower()
     slot["person_entity_id"] = canon
-    if not slot.get("username") and data is not None:
+    # An empty person id matches every row that has none: never by that.
+    if not slot.get("username") and data is not None and canon.startswith("person."):
         for key, entry in data.items():
             if not isinstance(key, str) or not fcfg.is_user_storage_key(key):
                 continue
@@ -872,8 +883,10 @@ def _normalize_guest_slot(
         if "." not in ent or ent in seen_entities:
             continue
         domain = ent.split(".", 1)[0]
-        # If entire domain is selected, persist only the domain scope.
-        if domain in seen_domains:
+        # If entire domain is selected, persist only the domain scope. Except a
+        # door: it counts only by name (_doorbell_unlock_allowed), so dropping
+        # it here took away a door the owner had ticked (APPS-1).
+        if domain in seen_domains and not _is_doorbell_door(ent):
             continue
         seen_entities.add(ent)
         normalized_entities.append(ent)
@@ -993,6 +1006,11 @@ def _read_guest_settings_for_username(
         )
     if isinstance(entry, dict):
         raw = {k: entry[k] for k in _GUEST_STORAGE_FIELDS if k in entry}
+        # The row key is the login. Working it out from the person id named
+        # somebody else, or nobody, for a linked login whose person is called
+        # differently (filip.p with person.filip): its expiry was never
+        # applied, and ending or deleting could reach another row (SEC-74).
+        raw["username"] = sk
         return _normalize_guest_slot(
             resolved_pid, raw, data=data, hass=hass
         )
@@ -1031,6 +1049,9 @@ def _write_guest_settings_for_username(data: dict, username: str, slot: dict) ->
 
 
 def _guest_slot_is_expired(now_ts: float, slot: dict) -> bool:
+    # A resident has no end date. Older rows can still hold one (APPS-7).
+    if str(slot.get("user_type") or "").strip().lower() == "resident":
+        return False
     expires_at = slot.get("expires_at")
     if expires_at is None:
         return False
@@ -1044,9 +1065,6 @@ def _guest_slot_is_expired(now_ts: float, slot: dict) -> bool:
 _EXPIRY_PURGE_DELAY_SECONDS = 7 * 24 * 3600  # 7 days
 
 
-def _invalidation_ack_matches_user(expected_norm_username: str, ws_user) -> bool:
-    exp = _norm_username(expected_norm_username)
-    for cand in _session_identity_candidates(ws_user):
-        if _norm_username(cand) == exp:
-            return True
-    return False
+async def _invalidation_ack_matches_user(hass, expected_norm_username: str, ws_user) -> bool:
+    expected = _norm_username(expected_norm_username)
+    return bool(expected) and expected in await _session_own_names(hass, ws_user)

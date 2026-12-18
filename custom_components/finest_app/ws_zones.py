@@ -19,6 +19,7 @@ before.
 from __future__ import annotations
 
 import logging
+import re
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
@@ -122,6 +123,67 @@ async def ws_create_zone(hass, connection, msg):
     )
 
 
+def _mentions_zone(value, entity_id: str, names: set[str]) -> bool:
+    """Whether part of an automation waits for this place.
+
+    By entity id anywhere (Home Assistant's zone triggers and conditions), or by
+    name as the state of a person or tracker, which is the zone's name.
+    """
+    if isinstance(value, str):
+        text = value.casefold()
+        if re.search(rf"(?<![\w.]){re.escape(entity_id)}(?![\w.])", text):
+            return True
+        # A template: {{ is_state('person.ana', 'Work') }}
+        return "{" in text and "person." in text and any(
+            f"{quote}{name}{quote}" in text for name in names for quote in ("'", '"')
+        )
+    if isinstance(value, list):
+        return any(_mentions_zone(item, entity_id, names) for item in value)
+    if not isinstance(value, dict):
+        return False
+    who = value.get("entity_id")
+    people = [str(e) for e in (who if isinstance(who, list) else [who])]
+    if any(e.startswith(("person.", "device_tracker.", "group.")) for e in people):
+        for key in ("to", "from", "not_to", "not_from", "state"):
+            states = value.get(key)
+            for state in states if isinstance(states, list) else [states]:
+                if isinstance(state, str) and state.strip().casefold() in names:
+                    return True
+    return any(_mentions_zone(item, entity_id, names) for item in value.values())
+
+
+async def _automations_using_zone(hass, entity_id: str) -> list[str]:
+    """The names of the automations that use this zone. Raises when the
+    automations cannot be read: "not known" is not "not used" (APPX-2)."""
+    from .owner_ha_proxy import _read_automation_configs  # noqa: PLC0415
+
+    state = hass.states.get(entity_id)
+    names = {entity_id.split(".", 1)[1], entity_id.split(".", 1)[1].replace("_", " ")}
+    if state is not None:
+        names.add(str(state.attributes.get("friendly_name") or state.name or ""))
+    names = {name.strip().casefold() for name in names if name.strip()}
+
+    configs = [c for c in await _read_automation_configs(hass) if isinstance(c, dict)]
+    known = {str(c.get("id") or "") for c in configs} - {""}
+    # And the ones from packages or split files, as Home Assistant runs them.
+    component = hass.data.get("automation")
+    for entity in getattr(component, "entities", None) or ():
+        raw = getattr(entity, "raw_config", None)
+        if isinstance(raw, dict) and str(raw.get("id") or "") not in known:
+            configs.append(dict(raw))
+    return sorted(
+        {
+            str(config.get("alias") or config.get("id") or "").strip()
+            for config in configs
+            if _mentions_zone(
+                {k: v for k, v in config.items() if k not in ("alias", "description", "id")},
+                entity_id,
+                names,
+            )
+        }
+    )
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "finest_app/delete_zone",
@@ -164,6 +226,28 @@ async def ws_delete_zone(hass, connection, msg):
     if storage is None:
         connection.send_error(
             msg["id"], "zone_unavailable", "Zones are not available right now."
+        )
+        return
+
+    try:
+        used_by = await _automations_using_zone(hass, entity_id)
+    except Exception:
+        _LOGGER.exception("Finest: could not check which automations use %s", entity_id)
+        connection.send_error(
+            msg["id"],
+            "zone_use_unknown",
+            "Could not check whether an automation uses this location. Try again.",
+        )
+        return
+    if used_by:
+        named = ", ".join(name for name in used_by if name) or "an automation"
+        connection.send_error(
+            msg["id"],
+            "zone_in_use",
+            # The app takes the names out of this sentence to say it in the
+            # person's language (automation_zone_picker_sheet.dart): an error
+            # carries nothing but its text. Keep the wording.
+            f"This location is used by {named}. Change that first.",
         )
         return
 

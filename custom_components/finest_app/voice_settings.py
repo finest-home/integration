@@ -154,13 +154,10 @@ async def get_from_global(hass) -> dict:
 
 async def set_on_global(hass, data: dict) -> None:
     """Persist voice settings into Finest global config store."""
-    store = fcfg.get_store(hass, _DOMAIN, fcfg.STORAGE_KEY_CONFIG)
-    raw = await store.async_load()
-    if not isinstance(raw, dict):
-        raw = {}
-    global_entry = fcfg.get_global_entry(raw)
-    global_entry[CONF_VOICE_SETTINGS] = data if isinstance(data, dict) else {}
-    await fcfg.save_global_only(hass, _DOMAIN, global_entry)
+    block = data if isinstance(data, dict) else {}
+    await fcfg.edit_global(
+        hass, _DOMAIN, lambda entry: entry.update({CONF_VOICE_SETTINGS: block})
+    )
 
 
 def public_view(options: dict | None) -> dict:

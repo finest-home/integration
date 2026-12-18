@@ -40,7 +40,6 @@ from . import passkey_host_binding as pkbind
 from .capabilities import integration_version
 from .ws_common import (
     _norm_username,
-    _session_identity_candidates,
 )
 from .ws_auth import (
     OWNER_REQUIRED_CODE,
@@ -49,6 +48,7 @@ from .ws_auth import (
     _home_has_owner,
     _load_config_store,
     _mint_finest_session_tokens,
+    _session_own_names,
 )
 from .session_storage import (
     DOMAIN,
@@ -57,6 +57,7 @@ from .session_storage import (
     _invalidation_ack_matches_user,
     _log_passkey_environment_error,
     _new_finest_user_storage_row,
+    _ordered_session_logins,
     _passkey_home_label_for_enroll,
     _passkey_policy_error,
     _passkey_rate_limit_block,
@@ -126,27 +127,38 @@ def _binding_fields(bound_host: str) -> dict[str, str]:
 
 
 async def _save_row_after_sign_in(hass, server_data: dict, storage_key: str, entry: dict) -> None:
-    """Write the one row a sign-in changed (SEC-71).
+    """Write what a sign-in changed (SEC-71, SEC-82).
 
-    The finish views loaded every row, waited for the signature check in the
-    executor, and then wrote every row back as it had been before the wait.
-    A member paused or removed during that wait was written back as active
-    (and signed in), and any other row changed meanwhile lost the change.
-    The row is now read again after the check and only it is written. Between
-    that read and this write nothing else runs: stored rows are in memory, and
-    Home Assistant's ``Store.async_save`` replaces them before it first waits.
-
-    A row that did not exist yet (the owner's first passkey) also has to be
-    listed in the home's settings, so that one case still writes the whole
-    store, from the copy read after the check.
+    The finish views read the row again after the signature check, and
+    ``persist_merged`` puts only their own changes onto the stored copy, so a
+    pause or a removal written meanwhile stays.
     """
-    key = _norm_username(storage_key)
-    listed = server_data.get("__global__", {}).get(fcfg.CONF_USER_STORAGE_KEYS)
-    if isinstance(listed, list) and key in {_norm_username(k) for k in listed}:
-        await fcfg.save_user_entry(hass, DOMAIN, key, entry)
-        return
-    server_data[key] = entry
-    await _persist_config_store(hass, server_data)
+    server_data[_norm_username(storage_key)] = entry
+    await fcfg.persist_merged(hass, DOMAIN, server_data)
+
+
+async def _mint_if_still_allowed(
+    hass, username: str, credential_id: str
+) -> tuple[dict | None, str]:
+    """A session, and why not when the member was paused or removed meanwhile.
+
+    Pausing saves the row and then ends the sessions there are. A session made
+    between those two would have survived, so the row is read once more after.
+    """
+    tokens = await _mint_finest_session_tokens(hass, username)
+    if tokens is None:
+        return None, ""
+    server_data = await _load_config_store(hass)
+    entry = _get_user_entry(server_data, username)
+    policy = _passkey_policy_error(hass, server_data, username, entry)
+    if not policy and pkauth.find_passkey(entry, credential_id) is None:
+        policy = "no_passkey"  # this phone was removed meanwhile
+    if policy:
+        refresh = hass.auth.async_get_refresh_token_by_token(tokens["refresh_token"])
+        if refresh is not None:
+            hass.auth.async_remove_refresh_token(refresh)
+        return None, policy
+    return tokens, ""
 
 
 def _auth_request_refusal(hass, request) -> dict | None:
@@ -262,7 +274,11 @@ class FinestPasskeyEnrollBeginView(HomeAssistantView):
             if refresh is None:
                 return self.json({"error": "unauthorized"}, status_code=401)
             session_user = refresh.user
-            candidates = _session_identity_candidates(session_user)
+            # The login itself first: an email login's short name can be the
+            # login of another member (SEC-74).
+            candidates = _ordered_session_logins(
+                await _session_own_names(hass, session_user)
+            )
             resolved = ""
             for cand in candidates:
                 nc = _norm_username(cand)
@@ -393,98 +409,100 @@ class FinestPasskeyEnrollFinishView(HomeAssistantView):
             _LOGGER.debug("webauthn enroll verify failed", exc_info=True)
             return self.json({"error": "invalid_attestation"}, status_code=401)
 
-        server_data = await _load_config_store(hass)
-        entry = _get_user_entry(server_data, username)
-        if purpose == "enroll_ticket":
-            if not enrollment_token:
-                return self.json({"error": "missing_enrollment_token"}, status_code=400)
-            if not isinstance(entry, dict) or not pkauth.consume_enrollment_ticket(
-                entry, enrollment_token
+        # One sign-in at a time from here: a ticket is spent once.
+        async with fcfg.sign_in_lock(hass, DOMAIN):
+            server_data = await _load_config_store(hass)
+            entry = _get_user_entry(server_data, username)
+            if purpose == "enroll_ticket":
+                if not enrollment_token:
+                    return self.json({"error": "missing_enrollment_token"}, status_code=400)
+                if not isinstance(entry, dict) or not pkauth.consume_enrollment_ticket(
+                    entry, enrollment_token
+                ):
+                    return self.json({"error": "invalid_enrollment_token"}, status_code=401)
+            elif purpose == "enroll_session":
+                auth = request.headers.get("Authorization", "")
+                if not auth.lower().startswith("bearer "):
+                    return self.json({"error": "unauthorized"}, status_code=401)
+                refresh = hass.auth.async_validate_access_token(auth[7:].strip())
+                if refresh is None:
+                    return self.json({"error": "unauthorized"}, status_code=401)
+                candidates = await _session_own_names(hass, refresh.user)
+                if username not in candidates:
+                    return self.json({"error": "forbidden"}, status_code=403)
+                if not isinstance(entry, dict):
+                    if _username_is_configured_owner_or_co_owner(server_data, hass, username):
+                        server_data[username] = _new_finest_user_storage_row(privileged=True)
+                        entry = server_data[username]
+                    else:
+                        return self.json(
+                            {"error": _no_invite_code(hass, server_data)}, status_code=401
+                        )
+            else:
+                return self.json({"error": "invalid_challenge"}, status_code=401)
+
+            policy = _passkey_policy_error(hass, server_data, username, entry)
+            if policy and not (
+                purpose == "enroll_session"
+                and policy == "no_invite"
+                and _username_is_configured_owner_or_co_owner(server_data, hass, username)
             ):
-                return self.json({"error": "invalid_enrollment_token"}, status_code=401)
-        elif purpose == "enroll_session":
-            auth = request.headers.get("Authorization", "")
-            if not auth.lower().startswith("bearer "):
-                return self.json({"error": "unauthorized"}, status_code=401)
-            refresh = hass.auth.async_validate_access_token(auth[7:].strip())
-            if refresh is None:
-                return self.json({"error": "unauthorized"}, status_code=401)
-            candidates = {
-                _norm_username(c) for c in _session_identity_candidates(refresh.user)
-            }
-            if username not in candidates:
-                return self.json({"error": "forbidden"}, status_code=403)
-            if not isinstance(entry, dict):
-                if _username_is_configured_owner_or_co_owner(server_data, hass, username):
-                    server_data[username] = _new_finest_user_storage_row(privileged=True)
-                    entry = server_data[username]
-                else:
-                    return self.json(
-                        {"error": _no_invite_code(hass, server_data)}, status_code=401
+                return self.json({"error": policy}, status_code=401)
+
+            # A credential id another row holds is refused (auth-3): a member who
+            # registered someone else's id (a software authenticator chooses it)
+            # shadowed that person's usernameless sign-in, which takes the first
+            # row holding the id.
+            if credential_id_on_another_row(
+                _user_passkey_rows(server_data), username, verified["credential_id"]
+            ):
+                return self.json({"error": "invalid_attestation"}, status_code=401)
+
+            # Hard cutover: drop leftover app-bound Ed25519 records (32-byte pubkeys).
+            existing = pkauth.normalize_passkeys(entry)
+            if any(
+                len(pkauth.b64decode(k.get("public_key") or "")) == 32 for k in existing
+            ):
+                pkauth.clear_passkeys(entry)
+            pkauth.upsert_passkey(
+                entry,
+                credential_id=verified["credential_id"],
+                public_key=verified["public_key"],
+                device_label=device_label,
+                device_id=device_id,
+                sign_count=verified["sign_count"],
+                transports=verified.get("transports"),
+            )
+            await _save_row_after_sign_in(hass, server_data, username, entry)
+            await _clear_user_session_mailbox(hass, username)
+            authz.clear_forge_token_failures(
+                domain_data,
+                client_ip=authz.request_client_ip(request),
+                username=username,
+                norm_username=_norm_username,
+            )
+
+            # Ticket enroll: mint tokens so onboarding can proceed without a second round-trip.
+            if purpose == "enroll_ticket":
+                try:
+                    tokens, policy = await _mint_if_still_allowed(
+                        hass, username, verified["credential_id"]
                     )
-        else:
-            return self.json({"error": "invalid_challenge"}, status_code=401)
+                except FinestAccountDisabledError:
+                    return self.json({"error": "account_disabled"}, status_code=401)
+                if policy:
+                    return self.json({"error": policy}, status_code=401)
+                if tokens is None:
+                    return self.json({"error": "user_not_found"}, status_code=500)
+                if ors.is_user_invite_storage_row(username, entry):
+                    person_id = f"person.{username}"
+                    slot = _read_guest_settings_for_username(server_data, username, person_id)
+                    await _consume_qr_use_if_needed(
+                        hass, server_data, username, person_id, slot
+                    )
+                return self.json({"status": "ok", **tokens})
 
-        policy = _passkey_policy_error(hass, server_data, username, entry)
-        if policy and not (
-            purpose == "enroll_session"
-            and policy == "no_invite"
-            and _username_is_configured_owner_or_co_owner(server_data, hass, username)
-        ):
-            return self.json({"error": policy}, status_code=401)
-
-        # A credential id another row holds is refused (auth-3): a member who
-        # registered someone else's id (a software authenticator chooses it)
-        # shadowed that person's usernameless sign-in, which takes the first
-        # row holding the id.
-        if credential_id_on_another_row(
-            _user_passkey_rows(server_data), username, verified["credential_id"]
-        ):
-            return self.json({"error": "invalid_attestation"}, status_code=401)
-
-        # Hard cutover: drop leftover app-bound Ed25519 records (32-byte pubkeys).
-        existing = pkauth.normalize_passkeys(entry)
-        if any(
-            len(pkauth.b64decode(k.get("public_key") or "")) == 32 for k in existing
-        ):
-            pkauth.clear_passkeys(entry)
-        pkauth.upsert_passkey(
-            entry,
-            credential_id=verified["credential_id"],
-            public_key=verified["public_key"],
-            device_label=device_label,
-            device_id=device_id,
-            sign_count=verified["sign_count"],
-            transports=verified.get("transports"),
-        )
-        # Loaded after the check above and written before anything else can
-        # run: a ticket is spent once, and nobody else's row is rewritten.
-        await _save_row_after_sign_in(hass, server_data, username, entry)
-        await _clear_user_session_mailbox(hass, username)
-        authz.clear_forge_token_failures(
-            domain_data,
-            client_ip=authz.request_client_ip(request),
-            username=username,
-            norm_username=_norm_username,
-        )
-
-        # Ticket enroll: mint tokens so onboarding can proceed without a second round-trip.
-        if purpose == "enroll_ticket":
-            try:
-                tokens = await _mint_finest_session_tokens(hass, username)
-            except FinestAccountDisabledError:
-                return self.json({"error": "account_disabled"}, status_code=401)
-            if tokens is None:
-                return self.json({"error": "user_not_found"}, status_code=500)
-            if ors.is_user_invite_storage_row(username, entry):
-                person_id = f"person.{username}"
-                slot = _read_guest_settings_for_username(server_data, username, person_id)
-                await _consume_qr_use_if_needed(
-                    hass, server_data, username, person_id, slot
-                )
-            return self.json({"status": "ok", **tokens})
-
-        return self.json({"status": "ok", "username": username})
+            return self.json({"status": "ok", "username": username})
 
 
 class FinestPasskeyLoginBeginView(HomeAssistantView):
@@ -716,32 +734,37 @@ class FinestPasskeyLoginFinishView(HomeAssistantView):
         # it. Read it again: whoever was paused, removed or had this passkey
         # taken away meanwhile is not signed in, and is not written back as
         # they were (SEC-71).
-        server_data = await _load_config_store(hass)
-        entry = _get_user_entry(server_data, storage_key)
-        policy = _passkey_policy_error(hass, server_data, storage_key, entry)
-        if policy:
-            return self.json({"error": policy}, status_code=401)
-        if not isinstance(entry, dict) or pkauth.find_passkey(entry, credential_id) is None:
-            return self.json({"error": "no_passkey"}, status_code=401)
+        async with fcfg.sign_in_lock(hass, DOMAIN):
+            server_data = await _load_config_store(hass)
+            entry = _get_user_entry(server_data, storage_key)
+            policy = _passkey_policy_error(hass, server_data, storage_key, entry)
+            if policy:
+                return self.json({"error": policy}, status_code=401)
+            if not isinstance(entry, dict) or pkauth.find_passkey(entry, credential_id) is None:
+                return self.json({"error": "no_passkey"}, status_code=401)
 
-        pkauth.update_passkey_sign_count(entry, credential_id, new_count)
-        if device_id:
-            pkauth.set_passkey_device_id(entry, credential_id, device_id)
-        if enrollment_token:
-            # Best effort by design: the assertion is already verified, so a
-            # token that is stale, spent, or minted for another row must not
-            # turn a good login into a failure.
-            pkauth.consume_enrollment_ticket(entry, enrollment_token)
-        await _save_row_after_sign_in(hass, server_data, storage_key, entry)
-        await _clear_user_session_mailbox(hass, storage_key)
+            pkauth.update_passkey_sign_count(entry, credential_id, new_count)
+            if device_id:
+                pkauth.set_passkey_device_id(entry, credential_id, device_id)
+            if enrollment_token:
+                # Best effort by design: the assertion is already verified, so a
+                # token that is stale, spent, or minted for another row must not
+                # turn a good login into a failure.
+                pkauth.consume_enrollment_ticket(entry, enrollment_token)
+            await _save_row_after_sign_in(hass, server_data, storage_key, entry)
+            await _clear_user_session_mailbox(hass, storage_key)
 
         try:
-            tokens = await _mint_finest_session_tokens(hass, storage_key)
+            tokens, policy = await _mint_if_still_allowed(
+                hass, storage_key, credential_id
+            )
         except FinestAccountDisabledError:
             # A verified passkey for a switched-off account: the assertion was
             # good, so this is not a credential failure and must not count
             # toward the enumeration/brute-force counters.
             return self.json({"error": "account_disabled"}, status_code=401)
+        if policy:
+            return self.json({"error": policy}, status_code=401)
         if tokens is None:
             return self.json({"error": "user_not_found"}, status_code=500)
         authz.clear_forge_token_failures(
@@ -787,7 +810,7 @@ class FinestAckInvalidationView(HomeAssistantView):
         if not rec:
             return self.json({"status": "ok", "matched": False})
         target = str(rec.get("username") or "")
-        if not _invalidation_ack_matches_user(target, user):
+        if not await _invalidation_ack_matches_user(hass, target, user):
             return self.json({"error": "forbidden"}, status_code=403)
         rec["event"].set()
         return self.json({"status": "ok", "matched": True})

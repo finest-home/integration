@@ -65,6 +65,19 @@ def default_trigger_message(hass, panel_entity_id: str) -> str:
     return "The alarm has been triggered!"
 
 
+async def _home_name(hass) -> str:
+    """The home's name as the owner set it, or "". Never holds the alert back."""
+    from . import config_storage as fcfg  # noqa: PLC0415
+
+    try:
+        raw = await fcfg.get_store(hass, DOMAIN, fcfg.STORAGE_KEY_CONFIG).async_load()
+        entry = fcfg.get_global_entry(raw if isinstance(raw, dict) else {})
+        return str(entry.get("home_label") or "").strip()
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("Finest alarm: no home name for the push", exc_info=True)
+        return ""
+
+
 async def async_handle_triggered(hass, instance) -> None:
     """Snapshot, then notify — through the service that knows about mutes.
 
@@ -105,12 +118,18 @@ async def async_handle_triggered(hass, instance) -> None:
             "slug": instance.slug,
         },
     }
+    from . import snapshot_access as fsnap  # noqa: PLC0415
+
+    # Which home this is: every home's panel has the same entity id, and a tap
+    # opened the panel of whichever home the app had open (APPG-1).
+    data.update(await fsnap.async_push_home_fields(hass))
+    home = await _home_name(hass)
+    if home:
+        data["subtitle"] = home
     if token:
         # The doorbell's convention: "image" (signed) for the notification
         # service extension, "snapshot_path" for an in-app surface. See
         # snapshot_access.
-        from . import snapshot_access as fsnap  # noqa: PLC0415
-
         data.update(await fsnap.async_push_image_fields(hass, token))
 
     await hass.services.async_call(
@@ -143,6 +162,10 @@ def _friendly(hass, entity_id: str) -> str:
         if name:
             return name
     return str(entity_id)
+
+
+#: How long one device may take to shut off before the run goes on without it.
+RESPONSE_TIMEOUT_SECONDS = 30
 
 
 async def _run_trip_responses(hass, instance) -> None:
@@ -197,9 +220,12 @@ async def _run_trip_responses(hass, instance) -> None:
             entity_id.split(".", 1)[0]
         ]
         try:
-            await hass.services.async_call(
-                service_domain, service, {"entity_id": entity_id}, blocking=True
-            )
+            # A device that never answers kept this run open, and the alarm's
+            # next push waits for this run (INTF-18).
+            async with asyncio.timeout(RESPONSE_TIMEOUT_SECONDS):
+                await hass.services.async_call(
+                    service_domain, service, {"entity_id": entity_id}, blocking=True
+                )
             return entity_id, True
         except Exception:  # noqa: BLE001 - one stuck valve must not stop the rest
             _LOGGER.exception(

@@ -68,6 +68,7 @@ from .ws_common import (
     _require_ha_admin,
 )
 from .ws_auth import (
+    _session_own_names,
     FINEST_CLIENT_IDS,
     _load_config_store,
     _preferred_storage_key_for_username_identifier,
@@ -194,6 +195,7 @@ from .ws_scheduled_toggles import (
 )
 from .ws_backups import (
     ws_list_dashboard_backups,
+    ws_get_config_backup_cloud_policy,
     ws_list_config_backups,
     ws_get_config_backup_diff,
     ws_restore_config_backup,
@@ -275,7 +277,9 @@ from . import push_quota_storage as pushquota
 from . import local_push_delivery as localpush
 from . import stats_cloud as fstatscloud
 from . import cloud_services as fcloud
+from . import remote_tunnel as fremote
 from . import camera_relay as fcamrelay
+from . import camera_clip_stream as fclipstream
 from . import camera_recordings as fcamrec
 from . import ha_changes as fhachanges
 from . import capabilities as fcapabilities
@@ -375,10 +379,22 @@ def _ensure_privileged_storage_row(data: dict, storage_key: str, *, hass) -> boo
     if not isinstance(entry, dict):
         data[sk] = _new_finest_user_storage_row(privileged=True)
         return True
-    if ors.persist_resident_slot_fields(entry):
+    changed = ors.persist_resident_slot_fields(entry)
+    if sk in {_norm_username(u) for u in _owner_usernames_from_data(data, hass)}:
+        # The owner cannot be paused, and no command gives them access back:
+        # a pause or an end date from before they were the owner goes.
+        for key, value in (
+            ("revoked", False),
+            ("account_on_hold", False),
+            ("hold_reason", ""),
+            ("expires_at", None),
+        ):
+            if entry.get(key):
+                entry[key] = value
+                changed = True
+    if changed:
         data[sk] = entry
-        return True
-    return False
+    return changed
 
 
 def _apply_view_others_from_msg(
@@ -486,6 +502,42 @@ def _layout_updated_at_from_slot(slot: dict) -> float:
     if isinstance(raw, (int, float)) and float(raw) > 0:
         return float(raw)
     return 0.0
+
+
+def _dashboard_revision(entry: dict, device_id: str) -> str:
+    """Names the dashboard layout this device has now, "" when it has none.
+
+    Of the layout, not of a time: the app stamped every save with the present, so
+    the check on the stamp below could not see that a tablet was saving a layout
+    from before another device's change (APPG-2).
+    """
+    # Hydrated: a device in a sync group stores only which group it is in.
+    return _layout_revision(_load_merged_config(entry)["perDevice"], device_id)
+
+
+def _layout_revision(per_device: dict, device_id: str) -> str:
+    bundle = _layout_bundle_from_device(per_device, device_id)
+    # Not part of the arrangement: the map saves its own switch without the
+    # layout, and the next change to a tile was then refused as out of date.
+    for key in ("dashboardLayoutUpdatedAt", "mapCombineNearbyPins"):
+        bundle.pop(key, None)
+    if not _bundle_has_layout(bundle):
+        return ""
+    raw = json.dumps(bundle, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _keep_stored_layout(entry: dict, merged_cfg: dict, device_id: str) -> None:
+    """Put this device's stored layout back into a save made on an older one."""
+    stored = _load_merged_config(entry)["perDevice"].get(device_id)
+    slot = merged_cfg["perDevice"].get(device_id)
+    if not isinstance(stored, dict) or not isinstance(slot, dict):
+        return
+    for key in _SHARED_LAYOUT_KEYS:
+        if key in stored:
+            slot[key] = copy.deepcopy(stored[key])
+        else:
+            slot.pop(key, None)
 
 
 def _max_layout_updated_at_in_sync_group(entry: dict, gid: str) -> float:
@@ -1254,6 +1306,7 @@ _DASHBOARD_SYNC_PRESERVE_KEYS = (
     "restorePromptDone",
     "restoreEnabled",
     "themeIndex",
+    "paletteId",
     "layoutDebugSavedAt",
     "layoutDebugLabel",
 )
@@ -1685,11 +1738,15 @@ async def _async_check_android_assetlinks_consistency(hass) -> None:
             rp_id,
         )
         return
-    _log_android_fingerprint_divergence(
-        fwellknown.compare_android_fingerprints(apex_fps, merged),
-        rp_id=rp_id,
-        url=url,
-    )
+    diff = fwellknown.compare_android_fingerprints(apex_fps, merged)
+    # The apex also lists the debug key, for Finest's test homes. A home that
+    # does not accept test builds is right not to have it: no fault to report.
+    debug = {
+        fwellknown.normalize_fingerprint(fp)
+        for fp in fwellknown.DEBUG_ANDROID_SHA256_CERTS
+    }
+    diff["only_on_apex"] = [fp for fp in diff["only_on_apex"] if fp not in debug]
+    _log_android_fingerprint_divergence(diff, rp_id=rp_id, url=url)
 
 
 def _schedule_android_assetlinks_check(hass) -> None:
@@ -1740,6 +1797,7 @@ async def async_setup(hass, config):
     from . import mobile_app_guard
 
     mobile_app_guard.install()
+    mobile_app_guard.install_registration_guard()
     if not hass.data[DOMAIN].get("notify_guard_unsub"):
         try:
             hass.data[DOMAIN]["notify_guard_unsub"] = (
@@ -1763,6 +1821,7 @@ async def async_setup(hass, config):
     hass.http.register_view(FinestPasskeyLoginBeginView())
     hass.http.register_view(FinestPasskeyLoginFinishView())
     hass.http.register_view(FinestAckInvalidationView())
+    await fclipstream.async_register(hass)
 
     websocket_api.async_register_command(hass, ws_list_passkeys)
     websocket_api.async_register_command(hass, ws_revoke_passkey)
@@ -1849,6 +1908,7 @@ async def async_setup(hass, config):
     websocket_api.async_register_command(hass, ws_list_dashboard_backups)
     websocket_api.async_register_command(hass, ws_restore_dashboard_backup)
     websocket_api.async_register_command(hass, ws_list_config_backups)
+    websocket_api.async_register_command(hass, ws_get_config_backup_cloud_policy)
     websocket_api.async_register_command(hass, ws_get_config_backup_diff)
     websocket_api.async_register_command(hass, ws_restore_config_backup)
     websocket_api.async_register_command(hass, ws_save_config_backup_settings)
@@ -1884,6 +1944,8 @@ async def async_setup(hass, config):
 
     fstatscloud.register_websocket_commands(hass)
     websocket_api.async_register_command(hass, fcloud.ws_refresh_cloud_services)
+    for command in fremote.COMMANDS:
+        websocket_api.async_register_command(hass, command)
     websocket_api.async_register_command(hass, fcamrelay.ws_get_camera_relay)
     websocket_api.async_register_command(hass, fcamrelay.ws_save_camera_relay)
     for command in fcamrec.COMMANDS:
@@ -1947,6 +2009,9 @@ async def async_setup(hass, config):
             push_data["hold_reason"] = str(data["hold_reason"])
 
         urgent = bool(push_data.get("force_logout") or push_data.get("access_invalidated"))
+        only = {
+            str(d or "").strip() for d in (data.get("target_device_ids") or [])
+        } - {""}
         # Picked before the first await: a removal purges these rows while the
         # sends are still out.
         devices = [
@@ -1955,6 +2020,7 @@ async def async_setup(hass, config):
             if isinstance(device, dict)
             and _norm_username(device.get("username")) == username
             and not device.get("logged_out")
+            and (not only or str(device.get("device_id") or "").strip() in only)
             and frelay.device_ready(device)
         ]
         # All phones at once: each relay call can take up to its 10 s timeout,
@@ -1985,14 +2051,8 @@ async def async_setup(hass, config):
     _register_finest_alarm_triggered_service(hass)
     _register_finest_alarm_presence_service(hass)
 
-    # Apply invitations that ran out, re-schedule pending 7-day purges, and
-    # check once a minute from now on.
+    # Re-schedule pending 7-day purges. Once: these tasks outlive a reload.
     asyncio.create_task(_recover_expiry_purge_tasks(hass))
-    _start_expiry_sweep(hass)
-    # The own-home add-on relay follows a dynamic DNS name (camera_relay.py).
-    fcamrelay.async_start_address_watch(hass)
-
-    await fbackup.async_configure_backup_scheduler(hass, async_track_time_change, callback)
 
     settings = await fbackup.async_get_backup_settings(hass)
     _backups, _ = await fbackup.async_list_config_backups(hass)
@@ -2222,12 +2282,28 @@ async def _async_setup_system_automations(hass) -> None:
         )
 
 
+async def _start_background_checks(hass) -> None:
+    """Start what ``async_unload_entry`` stops, at start and after every reload.
+
+    These were started from ``async_setup``, which a reload does not run: guests
+    stopped expiring and the daily backup stopped, until Home Assistant restarted
+    (SEC-75). Each call leaves one that is already running alone.
+    """
+    _start_expiry_sweep(hass)
+    # The own-home add-on relay follows a dynamic DNS name (camera_relay.py).
+    fcamrelay.async_start_address_watch(hass)
+    await fbackup.async_configure_backup_scheduler(hass, async_track_time_change, callback)
+    if not hass.data[DOMAIN].get("push_session_unsubs"):
+        await _sweep_push_rows_without_session(hass)
+
+
 async def async_setup_entry(hass, entry):
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN]["config_entry_id"] = entry.entry_id
     if "config_store" not in hass.data[DOMAIN]:
         await async_setup(hass, {})
 
+    await _start_background_checks(hass)
     data = await _load_config_store(hass)
     # Before anything can make an invite: members who exist now keep voice,
     # and a stored list of several owners becomes one owner and co-owners.
@@ -2288,6 +2364,9 @@ async def async_setup_entry(hass, entry):
     await fstatscloud.async_configure_stats_scheduler(hass)
     # Before the platforms: tts.py decides from it whether the engine exists.
     await fcloud.async_setup(hass)
+    # Finest Remote (own homes, once the owner switched it on); it dials out
+    # only after Home Assistant has started.
+    await fremote.async_setup(hass)
 
     # Install Traefik if missing; demote boot=auto when access is not ready.
     async def _bg_ensure_nestfi_addons(_now=None):
@@ -2455,6 +2534,7 @@ async def async_unload_entry(hass, entry):
         stats_unsub()
     sched.async_cancel_all(hass)
     fcloud.async_unload(hass)
+    await fremote.async_unload(hass)
     from . import family_calendar_push as fcalpush  # noqa: PLC0415
 
     fcalpush.async_cancel(hass)
@@ -3168,7 +3248,7 @@ async def ws_cleanup_orphan_mobile_app_devices(hass, connection, msg):
             "The account or device is missing.",
         )
         return
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
     if not any(_norm_username(c) == preferred_norm for c in cands):
         connection.send_error(
             msg["id"],
@@ -3463,7 +3543,16 @@ async def _sweep_push_rows_without_session(hass) -> None:
             )
 
 
-async def _async_remove_finest_mobile_apps_for_ids(hass, registration_ids) -> None:
+async def _async_remove_finest_mobile_apps_for_ids(
+    hass, registration_ids, *, users=()
+) -> None:
+    """Remove Finest's Mobile App registrations with these ids that belong to ``users``.
+
+    The ids come from the person's own rows, which a member can write, and Home
+    Assistant shows everyone's: somebody else's phone named there was removed
+    along with them (SEC-75). A registration whose user is gone may go.
+    """
+    own = {str(getattr(u, "id", "") or "") for u in users if u is not None} - {""}
     for rid in registration_ids or []:
         rid_s = str(rid or "").strip()
         if not rid_s:
@@ -3473,6 +3562,15 @@ async def _async_remove_finest_mobile_apps_for_ids(hass, registration_ids) -> No
             # Only Finest's registrations: a row could name another app's,
             # such as the owner's Home Assistant app (WS-INIT-A-5).
             continue
+        if found is not None:
+            holder = str((getattr(found, "data", None) or {}).get("user_id") or "")
+            if holder and holder not in own:
+                try:
+                    alive = await hass.auth.async_get_user(holder) is not None
+                except Exception:  # noqa: BLE001 - cannot tell: leave it
+                    alive = True
+                if alive:
+                    continue
         try:
             await _async_remove_mobile_app_config_entry_for_registration(hass, rid_s)
         except Exception:
@@ -3572,20 +3670,71 @@ def _registration_ids_referenced_by_other_installs(
     return ids
 
 
+async def _end_install_sessions(
+    hass, user, *, session_id: str, username: str, device_id: str, keep_session_id: str = ""
+) -> int:
+    """End the Home Assistant session one phone signed in with. Returns how many ended.
+
+    The phone's push row names its session (push_session.py). A phone that never
+    registered for push, or did so before rows named theirs, leaves nothing to
+    tell its session by: then every Finest session of the person goes that no
+    other phone of theirs accounts for, the caller's own excepted. The other
+    phones stay signed in, and the removed one never does (SEC-75).
+    """
+    if user is None:
+        return 0
+    raw = getattr(user, "refresh_tokens", None) or {}
+    sessions = {
+        str(getattr(rt, "id", "") or ""): rt
+        for rt in list(raw.values() if hasattr(raw, "values") else raw)
+        if str(getattr(rt, "client_id", "") or "") in FINEST_CLIENT_IDS
+    }
+    if session_id:
+        ending = [session_id] if session_id in sessions else []
+    else:
+        others = {
+            fpushsession.row_session_id(row)
+            for row in (hass.data.get(DOMAIN, {}).get("push_tokens") or {}).values()
+            if isinstance(row, dict)
+            and _norm_username(row.get("username")) == _norm_username(username)
+            and str(row.get("device_id") or "").strip() != device_id
+        }
+        ending = [
+            rid for rid in sessions if rid not in others and rid != keep_session_id
+        ]
+    ended = 0
+    for rid in ending:
+        try:
+            # A callback in Home Assistant: nothing to await.
+            hass.auth.async_remove_refresh_token(sessions[rid])
+            ended += 1
+        except Exception:  # noqa: BLE001 - one that fails must not keep the rest
+            _LOGGER.exception("Finest: could not end a session of %s", username)
+    return ended
+
+
 async def _async_remove_person_install(
     hass,
-    entry: dict,
+    data: dict,
+    storage_key: str,
     *,
-    username: str,
     device_id: str,
-    person_id: str = "",
+    person_id: str,
     revoke_passkeys: bool = True,
-    kick_device: bool = False,
+    keep_session_id: str = "",
 ) -> bool:
-    """Drop one install from the panel/grid. Shared blobs stay (emptiedAt if last)."""
+    """Take one phone away from a person: passkey, session, pushes, registration.
+
+    Saves ``data``. The order matters (SEC-75). The row is saved before the phone
+    is told, because telling it writes the same store and a later save of the
+    older copy erased the sign-out message. The phone is told before its session
+    ends and its push row goes, because the relay sends nothing to a phone
+    without them. Its session ends whether or not it heard.
+    """
     did = str(device_id or "").strip()
-    un = _norm_username(username)
-    if not did or not un:
+    un = _norm_username(storage_key)
+    entry = _get_user_entry(data, un)
+    if not did or not un or not isinstance(entry, dict):
         return False
     reg_ids, device_label = _registration_ids_for_user_installs(
         hass, entry, un, device_id=did
@@ -3595,11 +3744,42 @@ async def _async_remove_person_install(
     shared_ids = _registration_ids_referenced_by_other_installs(
         hass, entry, device_id=did
     )
+    push_row = (hass.data.get(DOMAIN, {}).get("push_tokens") or {}).get(f"{un}_{did}")
+    session_id = fpushsession.row_session_id(push_row)
     if revoke_passkeys:
         pkauth.revoke_passkeys_for_device(
             entry, device_id=did, device_label=device_label
         )
     _remove_dashboard_per_device_install(entry, did)
+    data[un] = entry
+    await _persist_config_store(hass, data)
+
+    try:
+        await _notify_invite_permissions_state_change(
+            hass,
+            person_id,
+            un,
+            force_logout=True,
+            target_device_ids=[did],
+        )
+    except Exception:
+        _LOGGER.debug(
+            "Finest App: targeted device kick failed for %s",
+            did[:12],
+            exc_info=True,
+        )
+    try:
+        user = await _get_ha_user_for_guest_slot(hass, person_id, un)
+    except Exception:  # noqa: BLE001 - no login, no session
+        user = None
+    await _end_install_sessions(
+        hass,
+        user,
+        session_id=session_id,
+        username=un,
+        device_id=did,
+        keep_session_id=keep_session_id,
+    )
     await _remove_stored_push_device(hass, un, did)
     removable_ids = {
         rid for rid in reg_ids if str(rid).strip().lower() not in shared_ids
@@ -3610,22 +3790,7 @@ async def _async_remove_person_install(
             "another install of this device",
             str(rid)[:16],
         )
-    await _async_remove_finest_mobile_apps_for_ids(hass, removable_ids)
-    if kick_device and person_id:
-        try:
-            await _notify_invite_permissions_state_change(
-                hass,
-                person_id,
-                un,
-                force_logout=True,
-                target_device_ids=[did],
-            )
-        except Exception:
-            _LOGGER.debug(
-                "Finest App: targeted device kick failed for %s",
-                did[:12],
-                exc_info=True,
-            )
+    await _async_remove_finest_mobile_apps_for_ids(hass, removable_ids, users=[user])
     return True
 
 
@@ -3718,7 +3883,6 @@ async def _async_expand_target_usernames(hass, raw_targets: list) -> set[str]:
         text = str(raw or "").strip()
         if not text:
             continue
-        expanded.update(_username_variants(text))
         norm = _norm_username(text)
         if norm:
             expanded.add(norm)
@@ -3727,7 +3891,6 @@ async def _async_expand_target_usernames(hass, raw_targets: list) -> set[str]:
             slug = _normalize_invite_username(text) or person_id.replace(" ", "_")
             person_id = f"person.{slug}"
         for key in _storage_keys_for_person_entity_id(data, person_id, hass=hass):
-            expanded.update(_username_variants(key))
             norm_key = _norm_username(key)
             if norm_key:
                 expanded.add(norm_key)
@@ -3735,21 +3898,14 @@ async def _async_expand_target_usernames(hass, raw_targets: list) -> set[str]:
 
 
 def _push_username_matches_targets(token_username: str, target_users: set[str]) -> bool:
+    """Whether a phone's login is one of the people picked.
+
+    Exactly: ``_async_expand_target_usernames`` has already turned each pick into
+    the person's own logins. Matching names that only look alike (``ana-b`` and
+    ``anab``, ``ana`` and ``ana@b.com``) sent one person's messages to another.
+    """
     token_norm = _norm_username(token_username)
-    if not token_norm:
-        return False
-    if token_norm in target_users:
-        return True
-    token_variants = _username_variants(token_norm)
-    if token_variants & target_users:
-        return True
-    token_slug = _alnum_slug(token_norm)
-    if not token_slug:
-        return False
-    for target in target_users:
-        if _alnum_slug(target) == token_slug:
-            return True
-    return False
+    return bool(token_norm) and token_norm in target_users
 
 
 async def _expand_push_targets_for_notification_config(
@@ -3770,12 +3926,20 @@ async def _expand_push_targets_for_notification_config(
         for d in (config.get("target_device_ids") or [])
         if str(d or "").strip()
     }
+    try:
+        data = await _load_config_store(hass)
+    except Exception:  # noqa: BLE001 - an alert is worth more than this filter
+        _LOGGER.exception("Finest: could not check whose access is paused before a notification")
+        data = {}
     out: list[dict] = []
     for info in _current_push_rows(tokens):
         did = str(info.get("device_id") or "").strip()
         if not _has_push_target(info):
             continue
         uname = str(info.get("username") or "")
+        if fperm.entry_is_inactive(_get_user_entry(data, uname)):
+            # Paused, ended or expired: no household news (SEC-75).
+            continue
         if scope == "selected_accounts":
             if not target_users or not _push_username_matches_targets(uname, target_users):
                 continue
@@ -4717,7 +4881,7 @@ async def ws_register_push_token(hass, connection, msg):
         return
     # Registering a token binds a device to `username`'s notify service, so this
     # has to be self-scoped the same way unregistering already is.
-    if not _ws_session_claims_username(ws_user, username):
+    if not await _ws_session_claims_username(hass, ws_user, username):
         connection.send_error(
             msg["id"],
             "forbidden",
@@ -4977,7 +5141,7 @@ async def ws_unregister_push_token(hass, connection, msg):
         )
         return
 
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
     if not any(_norm_username(c) == preferred_norm for c in cands):
         connection.send_error(
             msg["id"],
@@ -5024,7 +5188,7 @@ async def ws_mark_device_logged_out(hass, connection, msg):
             "The account or device is missing.",
         )
         return
-    if not _ws_session_claims_username(ws_user, username):
+    if not await _ws_session_claims_username(hass, ws_user, username):
         connection.send_error(
             msg["id"],
             "forbidden",
@@ -5081,31 +5245,14 @@ async def ws_remove_person_device(hass, connection, msg):
             "This person is not set up in Finest yet.",
         )
         return
-    auth_username = slot_storage_key
-    slot = _read_guest_settings_for_username(data, slot_storage_key, person_id)
-    if slot.get("username"):
-        auth_username = slot.get("username") or auth_username
     await _async_remove_person_install(
         hass,
-        entry,
-        username=auth_username,
+        data,
+        slot_storage_key,
         device_id=device_id,
         person_id=person_id,
-        revoke_passkeys=True,
-        kick_device=True,
+        keep_session_id=fpushsession.session_id_for(connection),
     )
-    if _norm_username(auth_username) != _norm_username(slot_storage_key):
-        await _async_remove_person_install(
-            hass,
-            entry,
-            username=slot_storage_key,
-            device_id=device_id,
-            person_id=person_id,
-            revoke_passkeys=False,
-            kick_device=False,
-        )
-    data[_norm_username(slot_storage_key)] = entry
-    await _persist_config_store(hass, data)
     connection.send_result(msg["id"], {"status": "success"})
 
 
@@ -5137,7 +5284,7 @@ async def ws_unregister_mobile_app_device(hass, connection, msg):
         )
         return
 
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
     if not any(_norm_username(c) == preferred_norm for c in cands):
         connection.send_error(
             msg["id"],
@@ -5201,7 +5348,7 @@ async def ws_unlink_mobile_tracker_from_user(hass, connection, msg):
         )
         return
 
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
     if not any(_norm_username(c) == preferred_norm for c in cands):
         connection.send_error(
             msg["id"],
@@ -5256,23 +5403,16 @@ async def _resolve_passkey_management_target(hass, connection, msg):
     if not isinstance(data, dict):
         data = {}
     ws_user = getattr(connection, "user", None)
+    own_names = await _session_own_names(hass, ws_user) if ws_user is not None else set()
     session_key, scode, serr = authz.resolve_self_device_qr_target(
         ws_user,
         storage_data=data,
         spoofed_username="",
         norm_username=_norm_username,
-        user_login_candidates=_user_login_candidates,
+        user_login_candidates=lambda _user, _claimed: own_names,
         resolve_storage_key=_resolve_storage_key_from_candidates,
     )
-    session_cands = (
-        {
-            _norm_username(c)
-            for c in _session_identity_candidates(ws_user)
-            if _norm_username(c)
-        }
-        if ws_user is not None
-        else set()
-    )
+    session_cands = own_names
     targeting_other = bool(
         explicit_target
         and explicit_target != (session_key or "")
@@ -5490,18 +5630,24 @@ async def ws_revoke_passkey(hass, connection, msg):
         ]
         if len(matches) == 1:
             did = str(matches[0].get("device_id") or "").strip()
+    data[_norm_username(target)] = entry
     if did:
         await _async_remove_person_install(
             hass,
-            entry,
-            username=target,
+            data,
+            target,
             device_id=did,
-            person_id=f"person.{_norm_username(target)}",
+            # The person the app knows itself by: it ignores a sign-out meant
+            # for anyone else.
+            person_id=_resolved_person_entity_id_for_storage_row(
+                hass, data, target, entry
+            )
+            or f"person.{_norm_username(target)}",
             revoke_passkeys=False,
-            kick_device=True,
+            keep_session_id=fpushsession.session_id_for(connection),
         )
-    data[_norm_username(target)] = entry
-    await _persist_config_store(hass, data)
+    else:
+        await _persist_config_store(hass, data)
     connection.send_result(msg["id"], {"status": "success"})
 
 
@@ -5561,12 +5707,12 @@ async def ws_reset_passkey_access(hass, connection, msg):
     await _purge_push_tokens_for_username(hass, auth_username)
     if _norm_username(auth_username) != _norm_username(slot_storage_key):
         await _purge_push_tokens_for_username(hass, slot_storage_key)
-    await _async_remove_finest_mobile_apps_for_ids(hass, reg_ids)
 
     try:
         user = await _get_ha_user_for_username(hass, auth_username)
     except Exception:
         user = None
+    await _async_remove_finest_mobile_apps_for_ids(hass, reg_ids, users=[user])
     if user is not None:
         await _finalize_passkey_reset_kick(
             hass,
@@ -6081,6 +6227,34 @@ async def _async_person_entity_id_for_username(hass, data: dict, username: str) 
     return ""
 
 
+async def _same_people_as_stored(
+    hass, data: dict, requested: list[str], stored: list[str]
+) -> list[str]:
+    """``requested`` with each name that is the same person as a ``stored`` one
+    replaced by the stored name.
+
+    The panel names a person by their person's slug until they have a Finest
+    row (``owner_test``), while the config flow stores their Home Assistant
+    login (``owner``). Compared as strings, an unchanged owner read as a new
+    one and the home's first Save was refused with ``owner_exists``.
+    """
+    if not requested or not stored:
+        return requested
+    stored_by_person: dict[str, str] = {}
+    for name in stored:
+        pid = await _async_person_entity_id_for_username(hass, data, name)
+        if pid.startswith("person."):
+            stored_by_person.setdefault(pid, name)
+    out: list[str] = []
+    for name in requested:
+        if name in stored:
+            out.append(name)
+            continue
+        pid = await _async_person_entity_id_for_username(hass, data, name)
+        out.append(stored_by_person.get(pid, name))
+    return _normalize_usernames(out)
+
+
 async def _person_ids_for_usernames(hass, data: dict, usernames: list[str]) -> list[str]:
     resolved: list[str] = []
     seen: set[str] = set()
@@ -6573,12 +6747,25 @@ def _merge_user_storage_rows(target_entry: dict, source_entry: dict) -> bool:
     except Exception:
         source_newer = False
 
+    # Two rows of one person: access that either of them ended or paused stays
+    # so, and a row made up with the defaults does not turn a resident into a
+    # guest.
+    for flag in ("revoked", "account_on_hold"):
+        if source_entry.get(flag) and not target_entry.get(flag):
+            target_entry[flag] = True
+            for detail in ("hold_reason", "expiry_hold_started_at"):
+                if source_entry.get(detail):
+                    target_entry[detail] = copy.deepcopy(source_entry[detail])
+            changed = True
+
     for key in metadata_keys:
         if key not in source_entry:
             continue
         if key not in target_entry:
             target_entry[key] = copy.deepcopy(source_entry[key])
             changed = True
+            continue
+        if key == "user_type" and target_entry.get(key) == "resident":
             continue
         if source_newer and target_entry.get(key) != source_entry.get(key):
             target_entry[key] = copy.deepcopy(source_entry[key])
@@ -6744,27 +6931,43 @@ async def _apply_owner_profile_display_name(
     )
 
 
-def _set_co_owner_person_ids_in_data(data: dict, person_ids: list[str], hass=None) -> None:
-    usernames: list[str] = []
-    seen: set[str] = set()
-    for pid in person_ids:
-        p = str(pid).strip().lower()
-        if not p.startswith("person."):
-            continue
-        key = _storage_key_for_person_entity_id(data, p)
-        if not key and "." in p:
-            key = _norm_username(p.split(".", 1)[1])
-        uname = _norm_username(key)
-        if not uname or uname in seen:
-            continue
-        seen.add(uname)
-        usernames.append(uname)
+def _remove_co_owner_in_data(data: dict, *, person_id: str, storage_key: str, hass=None) -> None:
+    """Take one person off the co-owner list and leave the others as they are.
+
+    The list holds logins. Writing it back from the persons that could be found
+    dropped every co-owner whose person could not be (INTC-12).
+    """
+    pid = str(person_id or "").strip().lower()
+    sk = _norm_username(storage_key)
+    keep = [
+        u
+        for u in _co_owner_usernames_from_data(data, hass=hass)
+        if _norm_username(u)
+        and _norm_username(u) != sk
+        and (not pid or _person_entity_id_for_username(hass, data, u) != pid)
+    ]
     global_entry = _get_global_entry(data)
-    global_entry[CONF_CO_OWNER_USERNAMES] = usernames
+    global_entry[CONF_CO_OWNER_USERNAMES] = keep
     global_entry["updated_at"] = time.time()
     data["__global__"] = global_entry
     if hass is not None:
-        _update_options_fields(hass, {CONF_CO_OWNER_USERNAMES: usernames})
+        _update_options_fields(hass, {CONF_CO_OWNER_USERNAMES: keep})
+
+
+def _add_co_owner_in_data(data: dict, person_id: str, hass=None) -> None:
+    """Add one person's login to the co-owner list."""
+    uname = _norm_username(_storage_key_for_person_entity_id(data, person_id, hass=hass))
+    if not uname:
+        return
+    names = _normalize_usernames(
+        [*_co_owner_usernames_from_data(data, hass=hass), uname]
+    )
+    global_entry = _get_global_entry(data)
+    global_entry[CONF_CO_OWNER_USERNAMES] = names
+    global_entry["updated_at"] = time.time()
+    data["__global__"] = global_entry
+    if hass is not None:
+        _update_options_fields(hass, {CONF_CO_OWNER_USERNAMES: names})
 
 
 def _invite_role_refusal(
@@ -6880,7 +7083,7 @@ async def _async_session_self_person_ids(
     if actor_person.startswith("person."):
         out.add(actor_person.strip().lower())
 
-    session_candidates = _session_identity_candidates(session_user)
+    session_candidates = await _session_own_names(hass, session_user)
     for cand in session_candidates:
         pid = _person_entity_id_for_username(hass, data, cand)
         if pid.startswith("person."):
@@ -7154,17 +7357,9 @@ def _entry_user_type(entry: dict) -> str:
 def _find_slot_storage_key_by_person_entity_id(
     data: dict, slot_person_entity_id: str, *, hass=None
 ) -> str:
-    target = str(slot_person_entity_id or "").strip().lower()
-    if not target.startswith("person."):
-        return ""
-    for key, entry in data.items():
-        if not isinstance(key, str) or not isinstance(entry, dict):
-            continue
-        if not fcfg.is_user_storage_key(key):
-            continue
-        if _person_entity_id_matches_storage_row(hass, data, key, target, entry):
-            return _norm_username(key)
-    return ""
+    """The row of this person: one that says so, before one merely named like it."""
+    keys = _storage_keys_for_person_entity_id(data, slot_person_entity_id, hass=hass)
+    return keys[0] if keys else ""
 
 
 def _normalize_home_config(cfg: dict | None) -> dict:
@@ -7266,7 +7461,48 @@ def _invite_display_name_in_use(
     return False
 
 
+_LIFETIME_KEYS = ("is_indefinite_lifetime", "lifetime_unit", "lifetime_value")
+
+#: What an owner decides about a member: what a save must not put back from an
+#: older copy. Not the whole row, which also holds the member's own settings.
+_ACCESS_REVISION_KEYS = (
+    "display_name",
+    "user_type",
+    "local_access_only",
+    "permissions_mode",
+    "allowed_domains",
+    "allowed_entity_ids",
+    "allowed_area_ids",
+    "expires_at",
+    "revoked",
+    "account_on_hold",
+    "hold_reason",
+    "feature_permissions",
+    "people_shown_on_map",
+    "view_others_location_history",
+)
+
+
+def _access_revision(slot: dict) -> str:
+    """Names the access a member has now. A form sends back the one it was
+    opened on, and a save from an older one is refused (SEC-83)."""
+    access = {}
+    for key in _ACCESS_REVISION_KEYS:
+        value = slot.get(key)
+        access[key] = sorted(map(str, value)) if isinstance(value, list) else value
+    raw = json.dumps(access, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _slot_is_resident(slot: dict) -> bool:
+    return str(slot.get("user_type", "guest") or "guest").strip().lower() == "resident"
+
+
 def _expiry_for_slot(now_ts: float, slot: dict):
+    # A resident lives here: an end date sent for one is the form's leftover
+    # from before Resident was chosen, and nobody is shown it (APPS-7).
+    if _slot_is_resident(slot):
+        return None
     if bool(slot.get("is_indefinite_lifetime", True)):
         return None
     unit = slot.get("lifetime_unit", "days")
@@ -7403,7 +7639,11 @@ async def _run_expiry_purge_after(
             user = await _get_ha_user_for_guest_slot(hass, person_id, auth_username)
         except Exception:
             pass
-        if user is not None:
+        if user is not None and _ha_user_is_privileged(user):
+            # An administrator's login is never switched off from here, as in
+            # purge_finest_user_slot: only its Finest sessions end.
+            await _revoke_user_refresh_tokens(hass, user, finest_only=True)
+        elif user is not None:
             await _revoke_user_refresh_tokens(hass, user)
             await _set_user_enabled(hass, user, False)
             await _remove_user_mobile_app_entries(hass, user)
@@ -7555,6 +7795,9 @@ async def _sync_member_ha_group(hass, data: dict, storage_key: str, *, user=None
     group they are made read-only instead, and the People tab says so.
     """
     try:
+        # As stored now: another save's changes are in there and not in ``data``.
+        if isinstance(data, fcfg.LoadedConfig):
+            data = await _load_config_store(hass)
         return await fmember.async_sync_member_group(
             hass, data, storage_key, explicit=True, user=user
         )
@@ -8337,6 +8580,9 @@ async def _append_user_session_mailbox(
     if targets:
         entry["target_device_ids"] = targets
     data = await _load_config_store(hass)
+    if _get_user_entry(data, un) is None:
+        # Nobody here has this name: no letterbox for it (SEC-77).
+        return
     box = data.get(USER_SESSION_SIGNALS) or {}
     if not isinstance(box, dict):
         box = {}
@@ -8411,7 +8657,7 @@ async def _ack_user_session_signal_device(hass, username: str, device_id: str) -
     await _persist_config_store(hass, data)
 
 
-def _ws_session_claims_username(session_user, username: str) -> bool:
+async def _ws_session_claims_username(hass, session_user, username: str) -> bool:
     """True when ``username`` is one the session has actually authenticated as.
 
     ``username`` is the *claim under test*, so it must be compared against the
@@ -8423,10 +8669,7 @@ def _ws_session_claims_username(session_user, username: str) -> bool:
     req = _norm_username(username)
     if not req:
         return False
-    for cand in _session_identity_candidates(session_user):
-        if _norm_username(cand) == req:
-            return True
-    return False
+    return req in await _session_own_names(hass, session_user)
 
 
 def _emit_invite_permissions_event(
@@ -8623,7 +8866,7 @@ async def _event_audience_for_session(hass, connection, msg):
     _, owner_code, _err = await _authorize_owner_or_error(hass, connection, msg, "")
     if not owner_code:
         return None
-    mine = {_norm_username(c) for c in _session_identity_candidates(ws_user)}
+    mine = await _session_own_names(hass, ws_user)
     try:
         key = _find_slot_storage_key_for_session(
             hass, await _load_config_store(hass), ws_user
@@ -8719,7 +8962,7 @@ async def ws_get_home_label(hass, connection, msg):
     if ws_user is not None:
         storage_key = _resolve_storage_key_from_candidates(
             data,
-            _session_identity_candidates(ws_user),
+            await _session_own_names(hass, ws_user),
         )
         if storage_key and isinstance(data.get(storage_key), dict):
             entry = data.get(storage_key) or {}
@@ -8981,7 +9224,7 @@ async def ws_get_dashboard_template(hass, connection, msg):
     template = _household_dashboard_template_from_global(global_entry)
     has_template = dts.household_template_has_layout(template)
 
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
     claimed = _norm_username(msg.get("username") or "")
     preferred = claimed if claimed and any(_norm_username(c) == claimed for c in cands) else ""
     resolved_key, _ = await _resolve_session_slot_person(hass, data, ws_user)
@@ -9114,7 +9357,7 @@ async def ws_apply_household_dashboard_template(hass, connection, msg):
     if code:
         connection.send_error(msg["id"], code, err)
         return
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
 
     data = await _load_config_store(hass)
     resolved_key, _ = await _resolve_session_slot_person(hass, data, ws_user)
@@ -9459,10 +9702,14 @@ async def ws_upsert_scene_config(hass, connection, msg):
                 unrestricted=False,
                 area_id_of=lambda eid: fmember.entity_area_id(hass, eid),
             )
+            await fws_sysauto.assert_member_scene_entities(
+                hass, ws_user, raw_config.get("entities")
+            )
         except ValueError as exc:
             connection.send_error(msg["id"], "forbidden", str(exc))
             return
 
+    new_scene_creator = ""
     try:
         existing = await scene_bootstrap.get_scene_config(hass, scene_id=scene_id)
         if (
@@ -9499,7 +9746,10 @@ async def ws_upsert_scene_config(hass, connection, msg):
             await scene_bootstrap.assert_can_create_custom_scene(
                 hass, scene_id, session_creator
             )
-        saved_id = await scene_bootstrap.upsert_scene_config(hass, scene_id, raw_config)
+            new_scene_creator = session_creator
+        saved_id = await scene_bootstrap.upsert_scene_config(
+            hass, scene_id, raw_config, creator_slug=new_scene_creator
+        )
         if existing is None and scene_bootstrap.is_finest_custom_scene_config_id(scene_id):
             # Ownership by user id from now on (INJECTION-4).
             creators_data = await _load_config_store(hass)
@@ -10158,11 +10408,13 @@ def _admin_device_access_labels(hass, slot: dict) -> dict:
 
 
 def _admin_invite_status(now_ts: float, slot: dict) -> str:
+    # First: an expiry also marks the row revoked, and what lets that person
+    # back in is a new end date, not "give access back".
+    if slot.get("hold_reason") == "invitation_expired":
+        return "expired"
     if slot.get("revoked"):
         return "revoked"
-    if slot.get("hold_reason") == "invitation_expired" or _guest_slot_is_expired(
-        now_ts, slot
-    ):
+    if _guest_slot_is_expired(now_ts, slot):
         return "expired"
     if slot.get("account_on_hold"):
         return "paused"
@@ -10518,6 +10770,7 @@ async def ws_save_integration_admin_settings(hass, connection, msg):
                 if _norm_username(u)
             ]
         )
+        owners = await _same_people_as_stored(hass, data, owners, old_owners)
         if not owners and old_owners:
             # A home always keeps an owner once it has one; everything that
             # brings people in stops without one.
@@ -10594,15 +10847,19 @@ async def ws_save_integration_admin_settings(hass, connection, msg):
             ]
         )
         # The owner is never also a co-owner.
-        owner_now = set(
+        owner_now = list(
             owners
             if "owner_usernames_text" in msg
             else _owner_usernames_from_data(data, hass=hass)
         )
-        co_owners = [u for u in co_owners if u not in owner_now]
-        if set(co_owners) != set(
-            _co_owner_usernames_from_data(data, hass=hass)
-        ) and not await _session_is_main_owner(
+        old_co_owners = _co_owner_usernames_from_data(data, hass=hass)
+        # The same person under the name the panel shows them by counts as
+        # the stored one, and the owner under another name is still the owner.
+        co_owners = await _same_people_as_stored(
+            hass, data, co_owners, [*owner_now, *old_co_owners]
+        )
+        co_owners = [u for u in co_owners if u not in set(owner_now)]
+        if set(co_owners) != set(old_co_owners) and not await _session_is_main_owner(
             hass, data, getattr(connection, "user", None)
         ):
             connection.send_error(
@@ -10907,9 +11164,11 @@ async def ws_list_people_access(hass, connection, msg):
         # row accidentally carries guest/resident user_type.
         if slot_pid in owner_person_ids:
             continue
+        # Of the stored row, before the line below makes it look ended.
+        revision = _access_revision(slot)
         if _guest_slot_is_expired(now_ts, slot):
             slot["revoked"] = True
-        out.append(slot)
+        out.append({**slot, "access_revision": revision})
     connection.send_result(msg["id"], {"guest_slots": out})
 
 
@@ -11095,9 +11354,21 @@ async def ws_create_or_prepare_invite(hass, connection, msg):
                 "another username.",
             )
             return
+    left_over = _get_user_entry(data, slot_storage_key)
     if (
         not reused_existing_slot
-        and _get_user_entry(data, slot_storage_key) is not None
+        and requested_user is None
+        and isinstance(left_over, dict)
+        and left_over.get("revoked")
+    ):
+        # Somebody whose access ended and whose login is gone, as a restored
+        # backup brings back: nothing signs in with this row. The new invite
+        # takes it over, without the old passkeys.
+        pkauth.clear_passkeys(left_over)
+        pkauth.set_enrollment_tickets(left_over, [])
+    elif (
+        not reused_existing_slot
+        and left_over is not None
         and slot_storage_key == requested_username
     ):
         connection.send_error(
@@ -11200,6 +11471,8 @@ async def ws_create_or_prepare_invite(hass, connection, msg):
     _apply_view_others_from_msg(slot, msg, default_if_missing=view_default)
     _apply_invite_feature_permissions(slot, msg)
     slot = _normalize_guest_slot(person_id, slot, data=data, hass=hass)
+    if _slot_is_resident(slot):
+        slot["is_indefinite_lifetime"] = True
     slot["expires_at"] = _expiry_for_slot(time.time(), slot)
     slot["revoked"] = False
     slot["updated_at"] = time.time()
@@ -11348,6 +11621,11 @@ async def ws_create_or_prepare_invite(hass, connection, msg):
         # panel's Change access sends voice). Owner-only, like the invite;
         # gated on CAPABILITY_VOICE_PERMISSION.
         vol.Optional("feature_permissions"): {str: bool},
+        # Gated on CAPABILITY_ACCESS_REVISION. ``access_revision`` is the one
+        # the form was opened on. ``extend_access`` says whether the owner set
+        # an end date in this save: without it the lifetime fields are ignored.
+        vol.Optional("access_revision"): str,
+        vol.Optional("extend_access"): bool,
     }
 )
 @websocket_api.async_response
@@ -11442,7 +11720,32 @@ async def ws_upsert_person_access(hass, connection, msg):
     ) and _send_owner_required_if_ownerless(hass, connection, msg, data):
         return
     is_new_row = not isinstance(data.get(_norm_username(slot_storage_key)), dict)
+    # "Only at home" and an end date reach the Home Assistant login itself, and
+    # an expired one is switched off a week later (SEC-52, SEC-75).
+    code, err = await _ha_admin_target_refusal(
+        hass, connection, person_id, slot_storage_key
+    )
+    if code:
+        connection.send_error(msg["id"], code, err)
+        return
     slot = _read_guest_settings_for_username(data, slot_storage_key, person_id, hass=hass)
+    if (
+        not is_new_row
+        and "access_revision" in msg
+        and msg["access_revision"] != _access_revision(slot)
+    ):
+        connection.send_error(
+            msg["id"],
+            "access_changed",
+            "This person's access was changed meanwhile. Open it again to see "
+            "how it is now, then make your change.",
+        )
+        return
+    stored_expires_at = slot.get("expires_at")
+    stored_lifetime = tuple(slot.get(key) for key in _LIFETIME_KEYS)
+    stored_expired = _guest_slot_is_expired(time.time(), slot) or (
+        slot.get("hold_reason") == "invitation_expired"
+    )
     current_user_type = str(slot.get("user_type", "guest") or "guest").strip().lower()
     if is_new_row and "local_access_only" not in msg:
         # A new row here is always a guest: "Only at home" starts on.
@@ -11454,14 +11757,29 @@ async def ws_upsert_person_access(hass, connection, msg):
         "allowed_domains",
         "allowed_entity_ids",
         "allowed_area_ids",
-        "is_indefinite_lifetime",
-        "lifetime_unit",
-        "lifetime_value",
         "show_resident_list",
         "show_guest_list",
     ):
         if key in msg:
             slot[key] = msg[key]
+    # Whose stay is it? Taking a room away from a seven-day guest on day six
+    # gave them seven more days, and renaming one whose stay was over let them
+    # back in (SEC-83). An app from before ``extend_access`` always sends the
+    # lifetime: the same one again is no change, except for a stay that is
+    # over, where it cannot be told from its "Extend access".
+    sent_lifetime = any(key in msg for key in _LIFETIME_KEYS)
+    same_lifetime = (
+        tuple(msg.get(key, was) for key, was in zip(_LIFETIME_KEYS, stored_lifetime))
+        == stored_lifetime
+    )
+    extends = is_new_row or (
+        sent_lifetime
+        and msg.get("extend_access", stored_expired or not same_lifetime)
+    )
+    if extends:
+        for key in _LIFETIME_KEYS:
+            if key in msg:
+                slot[key] = msg[key]
     if current_user_type == "guest":
         _apply_people_shown_from_msg(slot, msg)
     _apply_view_others_from_msg(slot, msg)
@@ -11476,17 +11794,28 @@ async def ws_upsert_person_access(hass, connection, msg):
             )
             return
     slot = _normalize_guest_slot(person_id, slot, data=data, hass=hass)
-    new_expires_at = _expiry_for_slot(time.time(), slot)
+    if _slot_is_resident(slot):
+        slot["is_indefinite_lifetime"] = True
+    new_expires_at = (
+        _expiry_for_slot(time.time(), slot)
+        if extends or _slot_is_resident(slot)
+        else stored_expires_at
+    )
     slot["expires_at"] = new_expires_at
-    slot["revoked"] = False
     slot["updated_at"] = time.time()
     # When an owner extends an expired invitation, clear the expiry hold state.
-    was_expiry_hold = slot.get("hold_reason") == "invitation_expired"
+    was_expiry_hold = (extends or _slot_is_resident(slot)) and (
+        slot.get("hold_reason") == "invitation_expired"
+    )
     now_ts_upsert = time.time()
     new_exp_float = float(new_expires_at) if new_expires_at is not None else None
     access_newly_restored = was_expiry_hold and (
         new_expires_at is None or (new_exp_float is not None and new_exp_float > now_ts_upsert)
     )
+    # Somebody whose access an owner ended stays ended: saving a name marked
+    # them active while their login was off.
+    if is_new_row or access_newly_restored:
+        slot["revoked"] = False
     if access_newly_restored:
         slot["hold_reason"] = ""
         slot["expiry_hold_started_at"] = 0.0
@@ -11639,7 +11968,15 @@ async def ws_upsert_person_access(hass, connection, msg):
         msg["id"],
         {
             "status": "success",
-            "guest_slot": slot,
+            "guest_slot": {
+                **slot,
+                # Of the row as it is read back, which is what the next save meets.
+                "access_revision": _access_revision(
+                    _read_guest_settings_for_username(
+                        data, slot_storage_key, person_id, hass=hass
+                    )
+                ),
+            },
             "warnings": warnings,
             "ha_group": ha_group_status,
         },
@@ -11790,8 +12127,21 @@ async def ws_generate_invite_qr(hass, connection, msg):
             bool(remote_url),
             url_meta,
         )
-        slot_storage_key = _derived_slot_username(person_id)
+        # By person, as every other command finds it. Using the person's name
+        # made a second row for a linked login called something else, and the
+        # code could never sign them in, or signed them in as the member whose
+        # login that name is (SEC-74).
+        slot_storage_key = _find_slot_storage_key_by_person_entity_id(
+            data, person_id, hass=hass
+        ) or _derived_slot_username(person_id)
         slot = _read_guest_settings_for_username(data, slot_storage_key, person_id)
+        if slot.get("revoked") or _guest_slot_is_expired(time.time(), slot):
+            connection.send_error(
+                msg["id"],
+                "access_ended",
+                "This person's access has ended. Give it back first.",
+            )
+            return
         auth_username = slot.get("username") or slot_storage_key
         if not auth_username:
             connection.send_error(msg["id"], "invalid_slot_username", "Could not work out a username for this invitation.")
@@ -11881,8 +12231,10 @@ async def ws_generate_invite_qr(hass, connection, msg):
 
         step = "save_slot"
         slot["username"] = auth_username
-        slot["revoked"] = False
-        slot["expires_at"] = _expiry_for_slot(time.time(), slot)
+        # A code is for another phone, not another stay: the end date the owner
+        # set stands.
+        if slot.get("expires_at") is None:
+            slot["expires_at"] = _expiry_for_slot(time.time(), slot)
         slot["updated_at"] = time.time()
         _materialize_invite_slot_row(data, slot_storage_key)
         if not _write_guest_settings_for_username(data, slot_storage_key, slot):
@@ -11977,10 +12329,14 @@ async def ws_generate_invite_qr(hass, connection, msg):
 async def ws_device_statement(hass, connection, msg):
     """A statement the app presents to the account service to become a device
     of this home (POST /api/v1/devices). Signed by the home key; the member is
-    the signed-in HA username, never a value the client chooses."""
+    the signed-in HA username, never a value the client chooses.
+
+    ``install_mode`` tells the app what to send with it: the phone's own name
+    only for a Finest installation (``appliance``), only its model for an own
+    home. The account service keeps names for appliances only either way."""
     username = str(msg.get("username") or "").strip()
     ws_user = getattr(connection, "user", None)
-    if ws_user is None or not _ws_session_claims_username(ws_user, username):
+    if ws_user is None or not await _ws_session_claims_username(hass, ws_user, username):
         connection.send_error(msg["id"], "forbidden", "This request is for a different account than the one signed in.")
         return
     install_id = str(msg.get("install_id") or "").strip()
@@ -12007,6 +12363,7 @@ async def ws_device_statement(hass, connection, msg):
             ),
             "home_id": fhomeid.home_id(identity),
             "api_url": fhomeid.api_url(identity),
+            "install_mode": finstall.mode(hass),
         },
     )
 
@@ -12020,11 +12377,17 @@ async def ws_device_statement(hass, connection, msg):
 @websocket_api.async_response
 async def ws_link_statement(hass, connection, msg):
     """The owner's claim on this home (POST /api/v1/homes/link), issued to an
-    owner session after the owner QR sign-in. Ten minutes, like every statement."""
-    username = str(msg.get("username") or "").strip()
-    _, code, err = await _authorize_qr_manager(hass, connection, msg, username)
-    if code:
-        connection.send_error(msg["id"], code, err)
+    owner session after the owner QR sign-in. Ten minutes, like every statement.
+
+    Not for a co-owner: the account service moves the home to the account that
+    presents it, and its phones follow that account's plan (the owner,
+    2026-12-13; SEC-66 keeps the connection code from them for the same reason)."""
+    if not await fstatscloud._caller_runs_the_home(hass, connection):
+        connection.send_error(
+            msg["id"],
+            "not_owner",
+            "Only the home's owner can connect it to a Finest account.",
+        )
         return
     identity = await fhomeid.async_load(hass)
     if not fhomeid.is_registered(identity):
@@ -12103,7 +12466,7 @@ async def ws_generate_owner_qr(hass, connection, msg):
     if not target:
         ws_user = getattr(connection, "user", None)
         if ws_user is not None:
-            for cand in _session_identity_candidates(ws_user):
+            for cand in sorted(await _session_own_names(hass, ws_user)):
                 nc = _norm_username(cand)
                 if nc in allowed:
                     target = nc
@@ -12221,12 +12584,13 @@ async def ws_generate_self_device_qr(hass, connection, msg):
     data = await _load_config_store(hass)
     if _send_owner_required_if_ownerless(hass, connection, msg, data):
         return
+    own_names = await _session_own_names(hass, ws_user)
     target, code, err = authz.resolve_self_device_qr_target(
         ws_user,
         storage_data=data if isinstance(data, dict) else {},
         spoofed_username=str(msg.get("username") or "").strip(),
         norm_username=_norm_username,
-        user_login_candidates=_user_login_candidates,
+        user_login_candidates=lambda _user, _claimed: own_names,
         resolve_storage_key=_resolve_storage_key_from_candidates,
     )
     if code:
@@ -12339,6 +12703,11 @@ async def ws_get_home_endpoints(hass, connection, msg):
         return
     ha_int, ha_ext = _ha_core_urls(hass)
     eff_local, eff_remote, meta = _resolve_qr_urls(hass)
+    # Finest Remote's switch on an own home, so the app can tell "on, not
+    # connected yet" from "off" in one answer (remote_tunnel/__init__.py).
+    remote_switch = fremote.finest_remote_enabled(hass)
+    if remote_switch is not None:
+        meta = {**meta, "finest_remote_enabled": remote_switch}
     nest = _nestfi_access_snapshot(hass)
     lan_ssids = await _effective_lan_ssids(hass)
     data = await _load_config_store(hass)
@@ -12443,6 +12812,10 @@ async def ws_set_invite_slot_hold_state(hass, connection, msg):
         return
     slot = _read_guest_settings_for_username(data, slot_storage_key, person_id)
     auth_username = slot.get("username") or slot_storage_key
+    code, err = await _ha_admin_target_refusal(hass, connection, person_id, auth_username)
+    if code:
+        connection.send_error(msg["id"], code, err)
+        return
     slot["account_on_hold"] = account_on_hold
     slot["updated_at"] = time.time()
     if not _write_guest_settings_for_username(data, slot_storage_key, slot):
@@ -12616,6 +12989,14 @@ async def ws_renew_invite_access(hass, connection, msg):
         connection.send_error(msg["id"], "slot_not_found", f"There is no invitation for {person_id}.")
         return
     slot = _read_guest_settings_for_username(data, slot_storage_key, person_id)
+    if _guest_slot_is_expired(time.time(), slot):
+        # It answered success and changed nothing: their time was still up.
+        connection.send_error(
+            msg["id"],
+            "invitation_expired",
+            "Their time is up. Set a new end date to let them back in.",
+        )
+        return
     auth_username = slot.get("username") or slot_storage_key
     code, err = await _ha_admin_target_refusal(hass, connection, person_id, auth_username)
     if code:
@@ -12694,7 +13075,7 @@ async def ws_pull_user_session_signals(hass, connection, msg):
         connection.send_error(msg["id"], "unauthorized", "")
         return
     username = str(msg.get("username") or "").strip()
-    if not _ws_session_claims_username(ws_user, username):
+    if not await _ws_session_claims_username(hass, ws_user, username):
         connection.send_error(msg["id"], "forbidden", "")
         return
     device_id = str(msg.get("device_id", "") or "").strip()
@@ -12723,7 +13104,7 @@ async def ws_ack_access_invalidation(hass, connection, msg):
         connection.send_result(msg["id"], {"status": "ok", "matched": False})
         return
     target = str(rec.get("username") or "")
-    if not _invalidation_ack_matches_user(target, ws_user):
+    if not await _invalidation_ack_matches_user(hass, target, ws_user):
         connection.send_error(
             msg["id"], "forbidden", "This sign-out belongs to a different account."
         )
@@ -12891,6 +13272,11 @@ async def ws_delete_person_access(hass, connection, msg):
                 f"failed_to_update_{FINEST_RESIDENTS_GROUP}({res_grp_err or 'unknown_error'})"
             )
 
+    # Their role goes with them: left on the list, the next guest given this
+    # name was a co-owner (INTA-9).
+    _remove_co_owner_in_data(
+        data, person_id=person_id, storage_key=slot_storage_key, hass=hass
+    )
     if slot_storage_key and _norm_username(slot_storage_key) in data:
         del data[_norm_username(slot_storage_key)]
     await _persist_config_store(hass, data)
@@ -13028,8 +13414,7 @@ async def ws_set_person_owner_state(hass, connection, msg):
             )
             return
         if person_id not in co_owner_ids:
-            next_co = [*co_owners, person_id]
-            _set_co_owner_person_ids_in_data(data, next_co, hass=hass)
+            _add_co_owner_in_data(data, person_id, hass=hass)
             _ensure_co_owner_access_slot(data, person_id, hass=hass)
     else:
         if person_id not in co_owner_ids:
@@ -13039,8 +13424,12 @@ async def ws_set_person_owner_state(hass, connection, msg):
                 "This user is not a co-owner.",
             )
             return
-        next_co = [p for p in co_owners if p.strip().lower() != person_id]
-        _set_co_owner_person_ids_in_data(data, next_co, hass=hass)
+        _remove_co_owner_in_data(
+            data,
+            person_id=person_id,
+            storage_key=_find_slot_storage_key_by_person_entity_id(data, person_id, hass=hass),
+            hass=hass,
+        )
 
     await _persist_config_store(hass, data)
     hass.bus.async_fire(
@@ -13152,10 +13541,9 @@ async def ws_delete_resident_user(hass, connection, msg):
     notify_username = str(
         prior_slot.get("username") or slot_storage_key or _derived_slot_username(person_id) or ""
     ).strip()
-    co_owners = [
-        pid for pid in _co_owner_person_ids_from_data(data, hass=hass) if pid != person_id
-    ]
-    _set_co_owner_person_ids_in_data(data, co_owners, hass=hass)
+    _remove_co_owner_in_data(
+        data, person_id=person_id, storage_key=slot_storage_key, hass=hass
+    )
     await _persist_config_store(hass, data)
 
     notify_handle = (
@@ -13454,14 +13842,11 @@ async def ws_purge_finest_user_slot(hass, connection, msg):
         _drop_all_dashboard_installs_keep_grids(entry)
     for name in {auth_username, slot_key}:
         await _purge_push_tokens_for_username(hass, name)
-    await _async_remove_finest_mobile_apps_for_ids(hass, registration_ids)
+    await _async_remove_finest_mobile_apps_for_ids(
+        hass, registration_ids, users=users.values()
+    )
 
-    co_owners = [
-        pid
-        for pid in _co_owner_person_ids_from_data(data, hass=hass)
-        if pid != person_id
-    ]
-    _set_co_owner_person_ids_in_data(data, co_owners, hass=hass)
+    _remove_co_owner_in_data(data, person_id=person_id, storage_key=slot_key, hass=hass)
     if slot_key in data:
         del data[slot_key]
     await _persist_config_store(hass, data)
@@ -13728,6 +14113,8 @@ async def _adopt_ha_user_into_slot(
         )
     _apply_invite_feature_permissions(slot, msg)
     slot = _normalize_guest_slot(person_id, slot, data=data, hass=hass)
+    if _slot_is_resident(slot):
+        slot["is_indefinite_lifetime"] = True
     slot["expires_at"] = _expiry_for_slot(time.time(), slot)
     slot["revoked"] = False
     slot["account_on_hold"] = False
@@ -14027,7 +14414,7 @@ async def ws_set_resident_location_sharing_for_residents(hass, connection, msg):
             if not row_key:
                 row_key = _resolve_storage_key_from_candidates(
                     data,
-                    _session_identity_candidates(ws_user),
+                    await _session_own_names(hass, ws_user),
                 )
             if not row_key:
                 row_key = _find_slot_storage_key_by_person_entity_id(
@@ -14055,10 +14442,13 @@ async def ws_set_resident_location_sharing_for_residents(hass, connection, msg):
         data[row_key] = entry
         storage_row_key = row_key
     await _persist_config_store(hass, data)
+    # The person whose row changed. ``username`` is the caller's to write: naming
+    # somebody else sent their phones a silent push each time, until the relay
+    # refused that phone everything, alarms included (SEC-77).
     await _notify_invite_permissions_state_change(
         hass,
         person_id.strip(),
-        username,
+        storage_row_key,
     )
     by_person = _resident_location_history_merged_map(data, hass=hass)
     if not storage_row_key:
@@ -14078,6 +14468,9 @@ async def ws_set_resident_location_sharing_for_residents(hass, connection, msg):
         )
     for alias in alias_ids:
         by_person[alias] = enabled
+    if code:
+        # Not an owner: their own answer, as the read command gives.
+        by_person = {alias: enabled for alias in alias_ids}
     connection.send_result(
         msg["id"],
         {
@@ -14184,7 +14577,7 @@ async def ws_set_resident_live_location_sharing_for_residents(hass, connection, 
             if not row_key:
                 row_key = _resolve_storage_key_from_candidates(
                     data,
-                    _session_identity_candidates(ws_user),
+                    await _session_own_names(hass, ws_user),
                 )
             if not row_key:
                 row_key = _find_slot_storage_key_by_person_entity_id(
@@ -14212,10 +14605,13 @@ async def ws_set_resident_live_location_sharing_for_residents(hass, connection, 
         data[row_key] = entry
         storage_row_key = row_key
     await _persist_config_store(hass, data)
+    # The person whose row changed. ``username`` is the caller's to write: naming
+    # somebody else sent their phones a silent push each time, until the relay
+    # refused that phone everything, alarms included (SEC-77).
     await _notify_invite_permissions_state_change(
         hass,
         person_id.strip(),
-        username,
+        storage_row_key,
     )
     by_person = _resident_live_location_merged_map(data, hass=hass)
     if not storage_row_key:
@@ -14235,6 +14631,9 @@ async def ws_set_resident_live_location_sharing_for_residents(hass, connection, 
         )
     for alias in alias_ids:
         by_person[alias] = enabled
+    if code:
+        # Not an owner: their own answer, as the read command gives.
+        by_person = {alias: enabled for alias in alias_ids}
     connection.send_result(
         msg["id"],
         {
@@ -14391,6 +14790,8 @@ def _session_is_owner_like(hass, data: dict, ws_user, actor_person: str) -> bool
     co_owners = _co_owner_person_ids_from_data(data, hass=hass)
     if actor_person and _person_id_in_co_owner_list(actor_person, owner_person_ids):
         return True
+    if fmember.session_is_held_co_owner(hass, data, ws_user):
+        return False
     if actor_person and _person_id_in_co_owner_list(actor_person, co_owners):
         return True
     return _username_matches_configured_owner_lists(
@@ -14545,19 +14946,24 @@ async def ws_set_primary_location_device(hass, connection, msg):
             )
             return
     await _persist_config_store(hass, data)
+    # The row that changed, not the name in the request (SEC-77).
     await _notify_invite_permissions_state_change(
         hass,
         person_id.strip(),
-        username,
+        target_key,
     )
+    by_person = _primary_location_device_merged_map(data, hass=hass)
+    manual = _primary_location_manual_required_merged_map(data, hass=hass)
+    if not actor_is_owner_like:
+        own = allowed_person_ids | {person_id.lower()}
+        by_person = {pid: value for pid, value in by_person.items() if pid in own}
+        manual = {pid: value for pid, value in manual.items() if pid in own}
     connection.send_result(
         msg["id"],
         {
             "status": "success",
-            "by_person": _primary_location_device_merged_map(data, hass=hass),
-            "primary_manual_required_by_person": _primary_location_manual_required_merged_map(
-                data, hass=hass
-            ),
+            "by_person": by_person,
+            "primary_manual_required_by_person": manual,
         },
     )
 
@@ -14578,7 +14984,7 @@ async def ws_get_config(hass, connection, msg):
     if code:
         connection.send_error(msg["id"], code, err)
         return
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
 
     data = await _load_config_store(hass)
     global_entry = _get_global_entry(data)
@@ -14664,6 +15070,7 @@ async def ws_get_config(hass, connection, msg):
             {
                 "hasExisting": False,
                 "config": cfg0,
+                "dashboard_revision": _dashboard_revision(entry, new_dev_id),
                 "peerDevices": [],
                 "accountPushDevices": _push_devices_for_login(
                     hass, ws_user, username
@@ -14751,6 +15158,7 @@ async def ws_get_config(hass, connection, msg):
         {
             "hasExisting": True,
             "config": merged,
+            "dashboard_revision": _dashboard_revision(entry, dev_id),
             "peerDevices": peers,
             "accountPushDevices": _push_devices_for_login(hass, ws_user, username),
             "debugDashboardSlots": dbg_meta,
@@ -14840,6 +15248,9 @@ def _dashboard_slot_write_error(entry, device_id: str, *other_ids: str, room: bo
         vol.Required("username"): str,
         vol.Required("device_id"): str,
         vol.Required("config"): dict,
+        # The ``dashboard_revision`` the layout in this save was changed from.
+        # Gated on CAPABILITY_DASHBOARD_REVISION.
+        vol.Optional("base_dashboard_revision"): str,
     }
 )
 @websocket_api.async_response
@@ -14852,7 +15263,7 @@ async def ws_save_config(hass, connection, msg):
     if code:
         connection.send_error(msg["id"], code, err)
         return
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
 
     data = await _load_config_store(hass)
     resolved_key, resolved_person = await _resolve_session_slot_person(
@@ -14906,6 +15317,10 @@ async def ws_save_config(hass, connection, msg):
             msg["id"], "invalid_device", "The device is missing."
         )
         return
+    layout_changed_elsewhere = (
+        "base_dashboard_revision" in msg
+        and msg["base_dashboard_revision"] != _dashboard_revision(entry, device_id)
+    )
     merged_cfg = _load_merged_config(entry)
     limit_error = _save_config_limit_error(config, device_id, merged_cfg)
     if limit_error:
@@ -14959,9 +15374,21 @@ async def ws_save_config(hass, connection, msg):
 
     layout_stale_reverted = False
     if device_id and incoming_touched_layout:
-        layout_stale_reverted = _resolve_stale_sync_group_layout_save(
-            entry, merged_cfg, device_id
-        )
+        if layout_changed_elsewhere:
+            # The same layout as the stored one is this device's own save again,
+            # whose answer never reached it. Compared the way it is stored.
+            sent = {"perDevice": {device_id: copy.deepcopy(merged_cfg["perDevice"][device_id])}}
+            _normalize_config_tab_entities(sent)
+            layout_changed_elsewhere = _layout_revision(
+                sent["perDevice"], device_id
+            ) != _dashboard_revision(entry, device_id)
+        if layout_changed_elsewhere:
+            _keep_stored_layout(entry, merged_cfg, device_id)
+            layout_stale_reverted = True
+        elif "base_dashboard_revision" not in msg:
+            layout_stale_reverted = _resolve_stale_sync_group_layout_save(
+                entry, merged_cfg, device_id
+            )
         slot = merged_cfg["perDevice"].get(device_id)
         if (
             isinstance(slot, dict)
@@ -15036,7 +15463,10 @@ async def ws_save_config(hass, connection, msg):
         "finest_app_dashboard_config_updated",
         {"storage_key": storage_key},
     )
-    result: dict = {"status": "success"}
+    result: dict = {
+        "status": "success",
+        "dashboard_revision": _dashboard_revision(entry, device_id),
+    }
     if layout_stale_reverted:
         result["layoutStaleRejected"] = True
     connection.send_result(msg["id"], result)
@@ -15060,7 +15490,7 @@ async def ws_sync_dashboard_layout_from_peer(hass, connection, msg):
     if code:
         connection.send_error(msg["id"], code, err)
         return
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
 
     device_id = str(msg.get("device_id", "") or "").strip()
     source_id = str(msg.get("source_device_id", "") or "").strip()
@@ -15165,7 +15595,7 @@ async def ws_delete_dashboard_device_layout(hass, connection, msg):
     if code:
         connection.send_error(msg["id"], code, err)
         return
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
 
     target_id = str(msg.get("target_device_id", "") or "").strip()
     if not target_id:
@@ -15239,7 +15669,7 @@ async def ws_unlink_dashboard_layout_sync(hass, connection, msg):
     if code:
         connection.send_error(msg["id"], code, err)
         return
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
 
     device_id = str(msg.get("device_id", "") or "").strip()
     if not device_id:
@@ -15324,7 +15754,7 @@ async def ws_save_debug_dashboard_slot(hass, connection, msg):
     if code:
         connection.send_error(msg["id"], code, err)
         return
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
 
     device_id = str(msg.get("device_id", "") or "").strip()
     if not device_id:
@@ -15420,7 +15850,7 @@ async def ws_apply_debug_dashboard_slot(hass, connection, msg):
     if code:
         connection.send_error(msg["id"], code, err)
         return
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
 
     device_id = str(msg.get("device_id", "") or "").strip()
     if not device_id:
@@ -15554,7 +15984,7 @@ async def ws_restore_dashboard_backup(hass, connection, msg):
     if code:
         connection.send_error(msg["id"], code, err)
         return
-    cands = _session_identity_candidates(ws_user)
+    cands = await _session_own_names(hass, ws_user)
 
     device_id = str(msg.get("device_id", "") or "").strip()
     backup_id = str(msg.get("backup_id", "") or "").strip()

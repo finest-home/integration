@@ -491,9 +491,16 @@ class DoorbellPolicy:
         # since turned the whole thing off must not open anything.
         if not self.settings.auto_unlock_enabled:
             return False
-        if now.weekday() not in self.settings.auto_unlock_days:
+        moment = now.time()
+        if not self.settings.window_contains(moment):
             return False
-        return self.settings.window_contains(now.time())
+        day = now.weekday()
+        start, end = self.settings.auto_unlock_start, self.settings.auto_unlock_end
+        if start > end and moment <= end:
+            # Past midnight the window is still the evening before's: "Friday,
+            # 22:00 to 02:00" opened on the night from Thursday (INTF-11).
+            day = (day - 1) % 7
+        return day in self.settings.auto_unlock_days
 
     # -- The decision -------------------------------------------------------
 
@@ -550,6 +557,15 @@ class DoorbellPolicy:
         key = now.date().isoformat()
         self.state.unlocks_by_date[key] = self.state.unlocks_by_date.get(key, 0) + 1
         self.state.prune(now.date())
+
+    def give_back_unlock(self, when: datetime) -> None:
+        """Nobody walked through the door opened at ``when``: not counted."""
+        key = when.date().isoformat()
+        left = self.state.unlocks_by_date.get(key, 0) - 1
+        if left > 0:
+            self.state.unlocks_by_date[key] = left
+        else:
+            self.state.unlocks_by_date.pop(key, None)
 
     #: Bounds on an arm somebody chose by hand. A minute is the shortest that
     #: is any use to a person walking to the door; a day is where "let the next

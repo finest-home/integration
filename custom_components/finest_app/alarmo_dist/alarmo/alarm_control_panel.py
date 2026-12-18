@@ -762,7 +762,7 @@ class AlarmoBaseEntity(AlarmControlPanelEntity, RestoreEntity):
             context_id=context_id,
         )
 
-    # FINEST PATCH: async, so the pending branch below can look up the caller.
+    # FINEST PATCH: async, so it can look up the caller.
     async def async_service_skip_delay_handler(self):
         """Service handler for alarmo.skip_delay."""
         _LOGGER.debug("Service alarmo.skip_delay was called")
@@ -777,19 +777,22 @@ class AlarmoBaseEntity(AlarmControlPanelEntity, RestoreEntity):
                 f"or '{AlarmControlPanelState.PENDING}'."
             )
 
-        elif self._state == AlarmControlPanelState.ARMING:
+        # FINEST PATCH: an automation (no user) or a Home Assistant
+        # administrator only, not every member who controls the panel. During
+        # the entry delay it sets the alarm off now. During the exit delay it
+        # arms now, and with a door open that fails and leaves the alarm
+        # disarmed, which alarm_disarm asks the PIN for.
+        from homeassistant.exceptions import Unauthorized
+
+        _finest_user_id = self._context.user_id if self._context else None
+        if _finest_user_id:
+            _finest_user = await self.hass.auth.async_get_user(_finest_user_id)
+            if _finest_user is None or not _finest_user.is_admin:
+                raise Unauthorized(context=self._context)
+
+        if self._state == AlarmControlPanelState.ARMING:
             self.async_arm(self.arm_mode, skip_delay=True)
         elif self._state == AlarmControlPanelState.PENDING:
-            # FINEST PATCH: skipping the entry delay sets the alarm off now;
-            # only an automation (no user) or a Home Assistant administrator
-            # may, not every member who controls the panel.
-            from homeassistant.exceptions import Unauthorized
-
-            _finest_user_id = self._context.user_id if self._context else None
-            if _finest_user_id:
-                _finest_user = await self.hass.auth.async_get_user(_finest_user_id)
-                if _finest_user is None or not _finest_user.is_admin:
-                    raise Unauthorized(context=self._context)
             self.async_trigger(entry_delay=0)
 
     @abstractmethod
@@ -1003,6 +1006,10 @@ class AlarmoAreaEntity(AlarmoBaseEntity):
                 initial_state,
             )
             if initial_state == AlarmControlPanelState.ARMING:
+                # FINEST PATCH: an arm that fails at the end of the delay goes
+                # back to this. Without it the panel stayed "arming" for good
+                # and refused every later arm.
+                self._revert_state = AlarmControlPanelState.DISARMED
                 self.async_arm(self.arm_mode)
             elif initial_state == AlarmControlPanelState.PENDING:
                 self.async_trigger()
@@ -1011,7 +1018,28 @@ class AlarmoAreaEntity(AlarmoBaseEntity):
             else:
                 self.async_update_state(initial_state)
         else:
-            self.async_update_state(AlarmControlPanelState.DISARMED)
+            # FINEST PATCH: Alarmo drops the panel's registry entry on a reload
+            # and on a new area name, and with it the state Home Assistant had
+            # saved: an armed home came back disarmed. Finest keeps the last
+            # state per area (finest_integration/alarm_engine.py).
+            _finest_last = self.hass.data.get("finest_app_alarm_last_states", {}).get(
+                self.area_id
+            )
+            if _finest_last and _finest_last[0] in const.ARM_MODES:
+                self.async_update_state(_finest_last[0])
+            elif _finest_last and _finest_last[0] in (
+                AlarmControlPanelState.ARMING,
+                AlarmControlPanelState.PENDING,
+                AlarmControlPanelState.TRIGGERED,
+            ):
+                self._arm_mode = _finest_last[1]
+                if _finest_last[0] == AlarmControlPanelState.ARMING:
+                    self._revert_state = AlarmControlPanelState.DISARMED
+                    self.async_arm(self.arm_mode)
+                else:
+                    self.async_trigger(entry_delay=0)
+            else:
+                self.async_update_state(AlarmControlPanelState.DISARMED)
 
         self.async_write_ha_state()
 

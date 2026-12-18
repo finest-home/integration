@@ -46,6 +46,9 @@ const OWNER_REQUIRED_TEXT = "Choose this home's owner first, on the Home tab of 
 // ws_set_entity_labels_batch takes at most this many names at once
 // (_ENTITY_LABELS_BATCH_MAX in __init__.py).
 const ENTITY_LABELS_BATCH_MAX = 50;
+// The camera relay choice list's "Finest relay, Coming soon." row: shown
+// disabled, never a camera relay mode, never sent to the integration.
+const CAMERA_RELAY_SOON = "finest-soon";
 
   // Home Assistant restarts (a Finest update through the add-on or HACS, or a
   // Restart button on this panel) drop its WebSocket; the frontend reconnects
@@ -78,9 +81,520 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     return "refresh";
   };
   // restart-watch-step:end
+
+  // What the "Remote access" card says, from the answer of
+  // finest_app/get_remote_tunnel (remote_tunnel/manager.py status()). Pure,
+  // so tests/test_panel_finest_remote.py runs it in node. `when(iso)` turns an
+  // ISO time into words, `when(iso, "date")` into a date (finestRemoteWhen).
+  // `home.registered` is get_home_identity's answer (false: this home is not
+  // connected to Finest), or missing while unknown.
+  // finest-remote-view:start
+  // Short times: today as a time of day ("14:52"), another day as a date and
+  // a time without seconds, kind "date" as a date alone.
+  const finestRemoteWhen = (iso, kind, now, locale) => {
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return String(iso);
+    const date = { day: "numeric", month: "short", year: "numeric" };
+    if (kind === "date") return dt.toLocaleDateString(locale, date);
+    const ref = now instanceof Date ? now : new Date();
+    const time = { hour: "numeric", minute: "2-digit" };
+    if (dt.toDateString() === ref.toDateString()) return dt.toLocaleTimeString(locale, time);
+    return dt.toLocaleString(locale, { ...date, ...time });
+  };
+  // `extra.now` is the time to compare with (a Date or ms; now when missing),
+  // `extra.refusedUntil` the retry_at of a change Finest just refused with
+  // `cooldown` (set_remote_tunnel), for when the status does not say it.
+  const finestRemoteView = (st, when, home = {}, extra = {}) => {
+    if (!st || st.hidden) return { hidden: true };
+    const nowMs = extra.now instanceof Date ? extra.now.getTime()
+      : Number.isFinite(extra.now) ? extra.now : Date.now();
+    // A Finest installation: the same name leads to the tunnel instead of
+    // the home's public address; its own certificate; no plan needed.
+    const inst = st.installation === true;
+    const at = (iso) => (iso ? when(iso) : "");
+    const day = (iso) => (iso ? when(iso, "date") : "");
+    // A time to wait for, said as a time of day, so rounded up to the
+    // minute: never earlier than Finest takes the change.
+    const atMinute = (ms) => at(new Date(Math.ceil(ms / 60000) * 60000).toISOString());
+    const cert = st.certificate || {};
+    const sites = Array.isArray(st.sites) ? st.sites : [];
+    const siteWords = {
+      connected: "connected",
+      connecting: "connecting",
+      waiting: "trying again shortly",
+      draining: "being serviced, trying again shortly",
+      not_enabled: "says Finest Remote is not on for this home yet",
+      refused: "did not accept this home's connection code",
+      error: "refused this home; restart Home Assistant or switch Finest Remote off and on",
+      stopped: "not connected",
+    };
+    const view = {
+      hidden: false,
+      checked: st.enabled === true,
+      switchDisabled: st.enabled !== true && st.entitled !== true,
+      card: { title: "Finest Remote", badges: [], meta: "", note: "", tone: "" },
+      sites: [],
+      certificate: "",
+      haUrl: null,
+      installation: inst,
+      // Off, Finest Direct and Finest Remote (st.remote_modes), where the
+      // home is offered the three; null where it has the switch.
+      modes: null,
+      mode: "",
+      confirm: {},
+      heading: "Remote access",
+      // An own home's Finest Direct port (st.direct), while it is the choice.
+      port: null,
+      // The port forward to make, said on its own line in the box.
+      forward: "",
+      // Finest waits a few minutes between changes of mode
+      // (st.mode_change): {until, line, refused} while it does, said by the
+      // choices; refused when a change was just refused for it.
+      cooldown: null,
+    };
+    const card = view.card;
+    const on = st.enabled === true;
+    const choices = st.remote_modes && typeof st.remote_modes === "object" ? st.remote_modes : null;
+    const mode = choices ? String(st.remote_mode || "") : "";
+    const own = st.off_remote_url && typeof st.off_remote_url === "object" ? String(st.off_remote_url.url || "") : "";
+    // An own home's Finest Direct port: where the router's port 443 goes.
+    const direct = !inst && st.direct && typeof st.direct === "object" ? st.direct : null;
+    const port = direct && Number.isInteger(direct.port) ? direct.port : 8443;
+    const lan = direct && direct.lan_address ? String(direct.lan_address) : "";
+    const forward = `Forward port 443 on your router to ${lan || "this Home Assistant machine"} port ${port}.`;
+    const words = { off: "Off", direct: "Finest Direct", proxy: "Finest Remote" };
+    if (choices) {
+      const reasons = {
+        no_public_address: "This home has no public internet address",
+        not_available: "Not available yet",
+        not_included: "Needs Finest Connect",
+        checking: "Checking Finest Connect",
+      };
+      // Changed a moment ago: Finest takes the next change of mode at
+      // `until` (the later of what the status and a refusal said), by this
+      // browser's clock. Off is never held back.
+      const change = st.mode_change && typeof st.mode_change === "object" ? st.mode_change : {};
+      const future = (iso) => {
+        const t = iso ? Date.parse(iso) : NaN;
+        return Number.isFinite(t) && t > nowMs ? t : null;
+      };
+      const statusUntil = future(change.next_change_at);
+      const refusedUntil = future(extra.refusedUntil);
+      const untilMs = Math.max(statusUntil || 0, refusedUntil || 0) || null;
+      if (untilMs) {
+        const until = untilMs === statusUntil ? change.next_change_at : extra.refusedUntil;
+        view.cooldown = {
+          until,
+          line: `Remote access was changed a moment ago. You can change it again at ${atMinute(untilMs)}.`,
+          refused: Boolean(refusedUntil),
+        };
+      }
+      view.heading = "Remote access";
+      view.mode = mode;
+      view.modes = [
+        ["off", "Off", "Finest does not provide remote access for this home. If you have your own (Home Assistant Link, your own domain, Tailscale), the app keeps using it."],
+        inst
+          ? ["direct", "Finest Direct", "The app reaches this home through its own internet address. This needs a public address and a port forward on the router."]
+          : ["direct", "Finest Direct", "The app reaches this home at its Finest address through this home's own internet address. This needs a public address and a port forward on the router."],
+        inst
+          ? ["proxy", "Finest Remote", "Finest's servers carry the connection, so this needs no port forward or public address."]
+          : ["proxy", "Finest Remote", "The app reaches this home at its Finest address through Finest's servers. This needs no port forward or public address."],
+      ].map(([id, title, text]) => {
+        const c = choices[id] || {};
+        // "cooldown" from the status counts only while it runs by this
+        // browser's clock, so the choice comes back on time by itself.
+        const blocked = c.possible === false && c.reason !== "cooldown";
+        const waiting = Boolean(view.cooldown) && id !== "off";
+        const disabled = mode !== id && (blocked || waiting);
+        const reason = !disabled ? ""
+          : blocked ? (reasons[c.reason] || "Not possible now")
+          : `Available again at ${atMinute(untilMs)}`;
+        return { id, title, text, checked: mode === id, disabled, reason };
+      });
+      // Asked before a change that can cut people off.
+      if (mode !== "off") {
+        // Off starts Finest's wait between changes too: say when the home
+        // can be switched back on, when Finest has said how long it waits.
+        const cooldownSeconds = Number.isInteger(change.cooldown_seconds) && change.cooldown_seconds > 0
+          ? change.cooldown_seconds : 0;
+        const back = cooldownSeconds
+          ? ` You can switch it back on after ${atMinute(Math.max(nowMs + cooldownSeconds * 1000, untilMs || 0))}.`
+          : "";
+        view.confirm.off = `Turn off remote access from Finest? People will no longer reach this home through its Finest address${st.address ? `, ${st.address}` : ""}. ${
+          own
+            ? `Away from home the app will use Home Assistant's own remote address, ${own}, instead.`
+            : "Home Assistant has no remote address of its own, so the app will have none to use away from home."
+        }${back}`;
+      }
+      if (inst && mode === "proxy") {
+        view.confirm.direct = "Switch to Finest Direct? The app will reach this home at its own internet address, which needs a public address and a port forward to this Home Assistant on the router. Without them the app cannot reach it away from home.";
+      }
+      if (!inst && mode !== "direct") {
+        view.confirm.direct = `Switch to Finest Direct? The app will reach this home at its Finest address through this home's own internet address, which needs a public address. ${forward} Home Assistant opens port ${port} on this machine for it. Without the port forward the app cannot reach this home away from home.`;
+      }
+      if (!inst && mode === "direct") {
+        view.port = {
+          port,
+          min: direct && Number.isInteger(direct.port_min) ? direct.port_min : 1024,
+          max: direct && Number.isInteger(direct.port_max) ? direct.port_max : 65535,
+          hint: `The port Home Assistant listens on for Finest Direct, from ${
+            direct && Number.isInteger(direct.port_min) ? direct.port_min : 1024
+          } to ${direct && Number.isInteger(direct.port_max) ? direct.port_max : 65535}${
+            direct && Number.isInteger(direct.home_assistant_port) ? `, other than Home Assistant's own ${direct.home_assistant_port}` : ""
+          }. The router forwards its port 443 to it.`,
+        };
+      }
+    }
+    // Said only while it does not work yet; once it does it is the meta line.
+    const later = st.address && !inst
+      ? ` This home's address will be ${st.address} once ${mode === "direct" ? "its port is open" : "it is connected"}.`
+      : "";
+    // Finest Connect is what every Finest plan includes; Finest Direct and Finest Remote
+    // are part of (the `remote` service).
+    const connect = "Finest Direct and Finest Remote are part of Finest Connect, which comes with a Finest plan. This home has no plan right now. You can get one in the Finest app.";
+    // Finest's outside check of Finest Direct (st.reachability, every home):
+    // what Finest found when it connected to this home's public address on
+    // port 443. null while it has not checked, cannot (an older Finest, or
+    // unavailable): then the card says what it said before.
+    const reach = st.reachability && typeof st.reachability === "object" ? st.reachability : null;
+    const reachLine = () => {
+      if (!reach || !reach.code || reach.code === "not_checked") return null;
+      const fresh = reach.limited !== true && Number.isFinite(reach.age_seconds) && reach.age_seconds < 120;
+      const time = reach.checked_at ? at(reach.checked_at) : "";
+      const stamp = !fresh && time ? ` (Finest checked at ${time}.)` : "";
+      const again = reach.limited === true ? " Finest can check again later." : "";
+      const address = reach.address || (direct && direct.public_address) || "this home's internet address";
+      if (reach.reachable === true) {
+        const when = fresh || !time ? "just now" : `at ${time}`;
+        return {
+          ok: true,
+          text: inst
+            ? `Finest reached this home from the internet ${when}: the Finest add-on answered.${again}`
+            : `Finest reached this home from the internet ${when}.${again}`,
+        };
+      }
+      if (reach.stage === "connect") {
+        return {
+          ok: false,
+          text: inst
+            ? `Finest could not reach this home at ${address} on port 443. The router must forward port 443 to this Home Assistant, where the Finest add-on answers; whoever installed Finest sets that up.${stamp}${again}`
+            : `Finest could not reach this home at ${address} on port 443. Check that your router forwards port 443 to ${lan || "this Home Assistant machine"} port ${port}.${stamp}${again}`,
+        };
+      }
+      if (reach.code === "expired_certificate") {
+        return {
+          ok: false,
+          text: `Finest reached this home, but its certificate has expired, so the app will refuse it. It renews on its own, so press Check again in a few minutes.${stamp}${again}`,
+        };
+      }
+      return {
+        ok: false,
+        text: inst
+          ? `Something other than the Finest add-on answered on port 443 at this home's address, so the router's port forward points elsewhere. Whoever installed Finest can check it.${stamp}${again}`
+          : `Something else answered on port 443 at your address: check the port forward's target.${stamp}${again}`,
+      };
+    };
+    // No answer from Finest about the plan yet (entitled null): its own
+    // state, not "Not included".
+    const checking = st.entitled !== true && st.entitled !== false
+      && (st.state === "off" || st.state === "not_included");
+    switch (checking ? "checking" : st.state) {
+      case "checking":
+        card.badges = [["Checking Finest Connect", "warn"]];
+        if (on) card.tone = "warn";
+        if (choices) card.title = words[mode] || "Off";
+        card.note = home.registered === false
+          ? "This home is not connected to Finest yet, so Finest cannot say whether it has Finest Connect, which Finest Direct and Finest Remote are part of. Home Assistant connects it on its own once it reaches Finest; the Notifications tab shows the connection."
+          : "Finest has not answered yet whether this home has Finest Connect, which Finest Direct and Finest Remote are part of. This home asks every 15 minutes; Check again asks now.";
+        if (on) card.note += " Finest Remote is switched on and starts once this home has Finest Connect.";
+        break;
+      case "off":
+        if (!inst && choices) {
+          // An own home's Off: Finest provides nothing; the owner's own stays.
+          card.title = "Off";
+          card.badges = st.remote_mode_pending ? [["Waiting for Finest", "warn"]] : [];
+          const away = own
+            ? `Away from home the app uses Home Assistant's own remote address, ${own}.`
+            : "Home Assistant has no remote address of its own, so the app has none to use away from home. If you set one up (Home Assistant Link, your own domain, Tailscale), the app uses it.";
+          if (st.entitled !== true) {
+            card.badges = [["Needs Finest Connect", "off"]];
+            card.note = `${connect} ${away}`;
+          } else {
+            card.note = `${st.remote_mode_pending ? "Off; Finest will be told as soon as it can be reached. " : ""}Finest does not provide remote access for this home. ${away}`;
+          }
+        } else if (inst && mode === "off") {
+          // The owner's choice: Finest provides nothing; their own stays.
+          card.title = "Off";
+          card.badges = st.remote_mode_pending ? [["Waiting for Finest", "warn"]] : [];
+          card.note = `${st.remote_mode_pending ? "Off; Finest will be told as soon as it can be reached. " : ""}Finest does not provide remote access for this home. ${
+            own
+              ? `Away from home the app uses Home Assistant's own remote address, ${own}.`
+              : "Home Assistant has no remote address of its own, so the app has none to use away from home. If you set one up (Home Assistant Link, your own domain, Tailscale), the app uses it."
+          }`;
+        } else if (inst) {
+          if (choices) card.title = "Finest Direct";
+          card.badges = [["Off", "off"]];
+          if (choices) card.badges = [];
+          card.note = choices
+            ? "The app reaches this home at its own public address. If it has none, or the router cannot forward a port to it, choose Finest Remote: the address stays the same."
+            : "The app reaches this home at its own public address. If it has none, or the router cannot forward a port to it, switch Finest Remote on: the address stays the same.";
+          const pub = st.public_address;
+          if (pub && pub.problem) {
+            const addr = pub.address ? ` (${pub.address})` : "";
+            card.badges.push(["No public address", "warn"]);
+            card.tone = "warn";
+            const advice = choices
+              ? "We recommend Finest Remote; the address stays the same."
+              : "We recommend switching Finest Remote on; the address stays the same.";
+            card.note = pub.problem === "cgnat"
+              ? `This home's internet address${addr} is shared by its internet provider (carrier-grade NAT), so a port forward cannot reach it. ${advice}`
+              : pub.problem === "private"
+                ? `This home's internet address${addr} is a private one: it sits behind another router, so a port forward on its own router cannot reach it. ${advice}`
+                : `Finest knows no public internet address for this home, so the app may not reach it away from home. ${advice}`;
+          }
+          const reached = reachLine();
+          if (reached) {
+            card.note = `${card.note} ${reached.text}`;
+            card.badges.push(reached.ok ? ["Reached from the internet", "on"] : ["Not reached from the internet", "warn"]);
+            if (!reached.ok && card.tone !== "fail") card.tone = "warn";
+            if (reached.ok && !card.tone) card.tone = "ok";
+          }
+        } else if (st.entitled === true) {
+          card.badges = [["Off", "off"]];
+          card.note = "Switch it on to reach this home from anywhere in the Finest app.";
+        } else {
+          card.badges = [["Needs Finest Connect", "off"]];
+          card.note = connect;
+        }
+        break;
+      case "not_included":
+        card.badges = [["Needs Finest Connect", "warn"]];
+        card.tone = "warn";
+        if (choices) card.title = words[mode] || card.title;
+        card.note = mode === "direct"
+          ? "This home no longer has Finest Connect, so Finest Direct's port on this machine is closed. It opens again on its own when this home has a Finest plan again."
+          : "This home no longer has Finest Connect, so Finest Remote is not connected. It comes back on its own when this home has a Finest plan again.";
+        break;
+      case "starting":
+        card.badges = [["Starting", "warn"]];
+        card.note = "Finest Remote starts once Home Assistant has finished starting.";
+        break;
+      case "not_connected":
+        card.badges = [["Not connected", "warn"]];
+        card.tone = "warn";
+        card.note = "This home is not connected to Finest yet, so Finest Remote cannot start.";
+        break;
+      case "not_available":
+        card.badges = [["Not available yet", "warn"]];
+        card.tone = "warn";
+        card.note = "Finest Remote is not available yet. This home asks again every 15 minutes.";
+        break;
+      case "unreachable":
+      case "unexpected_answer":
+        card.badges = [["Waiting for Finest", "warn"]];
+        card.tone = "warn";
+        card.note = "Finest could not be reached to set up this home's address. This home asks again every 15 minutes.";
+        break;
+      case "cooldown": {
+        // Finest Remote chosen here while Finest could not be told; Finest
+        // still holds the mode before it and takes the change once its wait
+        // is over (mode_change.next_change_at). This home tells it again then.
+        const next = st.mode_change && Date.parse(st.mode_change.next_change_at);
+        card.badges = [["Waiting for Finest", "warn"]];
+        card.tone = "warn";
+        card.note = Number.isFinite(next) && next > nowMs
+          ? `Remote access was changed a moment ago, so Finest takes Finest Remote at ${atMinute(next)}. This home's Finest address works again from then, and this home tells Finest again on its own.`
+          : "Remote access was changed a moment ago, so Finest takes Finest Remote in a moment. This home's Finest address works again from then, and this home tells Finest again on its own.";
+        break;
+      }
+      case "try_later":
+        card.badges = [["Waiting for Finest", "warn"]];
+        card.tone = "warn";
+        card.note = "Finest asked this home to wait before changing its address again. This home asks again every 15 minutes.";
+        break;
+      case "issuing_certificate":
+        if (inst) {
+          card.badges = [["Waiting for the certificate", "warn"]];
+          card.note = "Finest Remote uses this home's own certificate, which is not there yet. It connects once the certificate is issued; the Installer tab shows its state.";
+          break;
+        }
+        card.badges = [["Getting the certificate", "warn"]];
+        card.note = `This home is getting its own certificate for its address. It usually takes a few minutes.${later}`;
+        break;
+      case "waiting_for_certificate":
+        card.badges = [["Waiting for the certificate", "warn"]];
+        card.note = `Finest gives out a limited number of new certificates each week. This home's address will be ready after ${at(st.budget_retry_at)}, and it tries again on its own then.${later}`;
+        break;
+      case "certificate_failed":
+        if (inst) {
+          card.badges = [["Certificate problem", "fail"]];
+          card.tone = "fail";
+          card.note = `This home's certificate could not be renewed${cert.last_error ? ` (${cert.last_error})` : ""}. Finest Remote connects once it is; the Installer tab shows its state.`;
+          break;
+        }
+        card.badges = [["No certificate yet", "fail"]];
+        card.tone = "fail";
+        card.note = `The certificate for this home's address could not be issued yet${cert.last_error ? ` (${cert.last_error})` : ""}. This home tries again on its own.${later}`;
+        break;
+      case "certificate_unavailable":
+        card.badges = [["Cannot get a certificate", "fail"]];
+        card.tone = "fail";
+        card.note = "This Home Assistant is missing the Python packages acme and josepy, which Finest Remote needs for its certificate. See Settings, Repairs.";
+        break;
+      case "connecting":
+        card.badges = [["Connecting", "warn"]];
+        card.note = inst
+          ? "Connecting to Finest. Away from home the app reaches this home once a connection is up."
+          : later
+          ? `Connecting to Finest.${later}`
+          : "Connecting to Finest. The app gets this home's address once a connection is up.";
+        break;
+      case "listening": {
+        // An own home's Finest Direct: the port is open here; whether the
+        // router forwards to it cannot be seen from inside the home.
+        card.badges = [[`Open on port ${port}`, "on"]];
+        const pub = direct && direct.public_address ? ` (${direct.public_address})` : "";
+        const check = direct && direct.self_check && direct.self_check.ok === false
+          ? ` This Home Assistant did not answer on port ${port} itself (${direct.self_check.detail || "no answer"}).`
+          : "";
+        const lost = st.access_error === "no_public_address"
+          ? " Finest sees no public internet address for this home right now, so its Finest address may not lead here."
+          : st.access_error
+            ? " Finest could not be reached just now to check this home's address; it stays as it was."
+            : "";
+        if (check || st.access_error === "no_public_address") card.tone = "warn";
+        const reached = reachLine();
+        if (reached) {
+          card.badges.push(reached.ok ? ["Reached from the internet", "on"] : ["Not reached from the internet", "warn"]);
+          if (!reached.ok) card.tone = "warn";
+          else if (!card.tone) card.tone = "ok";
+        }
+        card.note = `The app reaches this home at its Finest address through this home's own internet address${pub}.${check}${lost} ${
+          reached ? reached.text : (direct && direct.reachability_message) || "Finest can't check this from here: open the app on mobile data to confirm."
+        }`;
+        view.forward = forward;
+        break;
+      }
+      case "port_in_use":
+      case "port_not_allowed":
+      case "listen_failed":
+        card.badges = [[st.state === "port_in_use" ? "Port in use" : "Port not open", "fail"]];
+        card.tone = "fail";
+        card.note = `${(direct && direct.error_message) || `Port ${port} could not be opened.`} Choose another port below, then forward port 443 on your router to it.`;
+        break;
+      case "connected":
+        card.badges = [["Connected", "on"]];
+        card.tone = "ok";
+        card.note = inst
+          ? "The Finest app reaches this home through Finest when it is away from home, at the same address as before."
+          : "The Finest app reaches this home through Finest when it is away from home.";
+        break;
+      default:
+        card.badges = [[String(st.state || "Unknown"), "warn"]];
+    }
+    // The choice, as the card's title where the three choices are.
+    if (choices && mode === "proxy") card.title = "Finest Remote";
+    if (choices && mode === "direct" && !inst) card.title = "Finest Direct";
+    // Said once about the last change of mode (Finest cannot do Off yet);
+    // Off waiting for Finest is said above.
+    if (choices && st.remote_mode_message && !st.remote_mode_pending) {
+      card.note = `${card.note} ${st.remote_mode_message}`.trim();
+    }
+    // An installation that asked to be reached directly again and has no
+    // public address: Finest Remote stays on (direct_refused).
+    if (inst && on && st.direct_refused) {
+      card.badges.push(["No public address", "warn"]);
+      if (card.tone !== "fail") card.tone = "warn";
+      card.note += choices
+        ? " This home has no public internet address, so the app cannot reach it directly. Remote access stays Finest Remote until it has one."
+        : " This home has no public internet address, so the app cannot reach it directly. Finest Remote stays on and remains the way the app reaches this home until it has one.";
+    }
+    // The address is shown as the card's address only while it works.
+    if (st.address && (on || mode === "direct") && st.serving === true) card.meta = st.address;
+    // Sites only once there is something to connect: a certificate, and
+    // Finest Remote on its way up or up (not while the plan is unknown or
+    // lost, nor before the certificate).
+    const upOrComing = on && cert.present === true && (st.state === "connecting" || st.state === "connected");
+    if (upOrComing) {
+      // Sites by position: the door names are Finest's, not the customer's;
+      // the name stays in the tooltip for support.
+      view.sites = sites.map((s, i) => {
+        const host = String(s.server || "").replace(/:443$/, "");
+        let words = siteWords[s.state] || String(s.state || "");
+        if (s.state === "waiting" && s.retry_at) words = `trying again at ${at(s.retry_at)}`;
+        if (s.state === "error" && (s.last_reason === "version" || s.last_reason === "protocol")) {
+          words = "does not accept this version of Finest; update the Finest integration";
+        }
+        return { text: `Site ${i + 1}: ${words}`, title: host };
+      });
+    }
+    const portStates = ["listening", "port_in_use", "port_not_allowed", "listen_failed"];
+    if ((upOrComing || (mode === "direct" && cert.present === true && portStates.includes(st.state))) && cert.not_after) {
+      const days = cert.days_remaining;
+      view.certificate = Number.isInteger(days) && days >= 0
+        ? `Certificate valid for about ${days} ${days === 1 ? "day" : "days"} (until ${day(cert.not_after)}); it renews on its own.`
+        : `Certificate valid until ${day(cert.not_after)}; it renews on its own.`;
+    }
+    // Home Assistant's own remote address (Settings, System, Network), which
+    // Finest Remote and Finest Direct leave alone unless the owner asks
+    // (finest_app/set_remote_tunnel_ha_url). An installation's already is
+    // its e- name: nothing to offer.
+    if (inst) return view;
+    const haUrl = String(st.ha_external_url || "");
+    const previous = st.ha_previous_external_url;
+    const remembered = typeof previous === "string";
+    // The Finest address works: Finest Remote connected, or Finest Direct's
+    // port open.
+    const working = st.state === "connected" || st.state === "listening";
+    if (st.ha_external_url_matches === true) {
+      view.haUrl = {
+        line: working
+          ? "Home Assistant's remote address is the Finest address."
+          : mode === "direct"
+            ? "Home Assistant's remote address is still the Finest address, which does not work while Finest Direct's port is not open."
+            : mode === "off"
+              ? "Home Assistant's remote address is still the Finest address, which does not work while remote access from Finest is off."
+              : "Home Assistant's remote address is still the Finest address, which does not work while Finest Remote is not connected.",
+        action: "",
+        button: "",
+        confirm: "",
+      };
+      if (remembered && previous) {
+        view.haUrl.action = "restore";
+        view.haUrl.button = "Put the old address back";
+        view.haUrl.confirm = `Put Home Assistant's remote address back to ${previous}? Links Home Assistant sends, such as in notifications, use that address again.`;
+      } else if (remembered) {
+        // It had none before: putting it back clears it.
+        view.haUrl.action = "restore";
+        view.haUrl.button = "Clear Home Assistant's remote address";
+        view.haUrl.confirm = "Clear Home Assistant's remote address? It had none before it was set to the Finest address. Links Home Assistant sends, such as in notifications, then have no remote address.";
+      }
+    } else if (working && st.address) {
+      const before = remembered ? previous : haUrl;
+      view.haUrl = {
+        line: haUrl
+          ? `Home Assistant's remote address is ${haUrl}.`
+          : "Home Assistant's remote address is not set.",
+        action: "use",
+        button: "Use the Finest address in Home Assistant",
+        confirm: `Set Home Assistant's remote address (Settings, System, Network) to ${st.address}? Links Home Assistant sends, such as in notifications, and other integrations will use it. ${
+          before
+            ? `The address it had before, ${before}, is remembered so you can put it back, and ${choices ? "choosing Off" : "switching Finest Remote off"} puts it back too.`
+            : `Home Assistant has no remote address now; ${choices ? "choosing Off" : "switching Finest Remote off"} clears it again, and so does a button here.`
+        } The local address does not change.`,
+      };
+    }
+    return view;
+  };
+  // finest-remote-view:end
   const RESTART_WATCH_POLL_MS = 2000;
   // A dropped connection that comes back within this is a blip, not a restart.
   const RESTART_BANNER_DELAY_MS = 2000;
+  // A loader whose last ask failed is not asked again by a render for this
+  // long. While Home Assistant restarts every call fails at once, and each
+  // failed load re-renders, which starts the load again: without the pause
+  // that cycle never hands control back to the browser and the tab freezes.
+  const LOAD_RETRY_PAUSE_MS = 5000;
   const RESTART_PROBE_TIMEOUT_MS = 8000;
   const RESTART_SLOW_MS = 3 * 60000;
   const RESTART_GIVE_UP_MS = 15 * 60000;
@@ -355,6 +869,10 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     }
     this._dashboardLoading = false;
     this._slotsLoading = false;
+    if (this._finestRemoteTimer) {
+      clearTimeout(this._finestRemoteTimer);
+      this._finestRemoteTimer = null;
+    }
     if (this._relatedRenderFrame != null) {
       cancelAnimationFrame(this._relatedRenderFrame);
       this._relatedRenderFrame = null;
@@ -546,6 +1064,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     if (tab === "settings" && !this._dashboardLoading) {
       void this._loadDashboard();
     }
+    // Remote access sits on the Remote tab, above the camera relay.
+    if (tab === "relay") void this._loadFinestRemote();
     if (tab === "settings" || tab === "relay" || tab === "installer") {
       // Notes about changes Finest made (a restart to finish, a default that
       // changed) and, on installations, the settings Finest set.
@@ -580,7 +1100,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     }
     if (tab === "people") {
       this._ensureInviteFormAux();
-      if (!this._slotsLoading && this._slots.length === 0) void this._loadSlots();
+      if (!this._slotsLoading) void this._loadSlots();
     }
     if (tab === "dashboard" && !this._dashboardTemplateDraft && !this._dashboardTemplateLoading) {
       void this._loadDashboardTemplate(false);
@@ -593,7 +1113,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       void this._ensureDevicesPreviewSort();
       void this._ensureDevicesAreas();
     }
-    if (tab === "appliances" && !this._sysAutoLoading && !this._sysAutoLoaded) {
+    if (tab === "appliances" && !this._sysAutoLoading) {
       void this._loadSystemAutomations();
       // The recipient picker draws on the People payload, which otherwise only
       // loads when that tab is opened first.
@@ -703,6 +1223,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       inviteAreas: multi("invite-areas").join(","),
       inviteDoors: multi("invite-doors").join(","),
       inviteIndefinite: checked("invite-indefinite", this._form.inviteIndefinite),
+      inviteNewEnd: checked("invite-new-end", this._form.inviteNewEnd),
       inviteLifetimeUnit: val("invite-lifetime-unit", this._form.inviteLifetimeUnit),
       inviteLifetimeValue: val("invite-lifetime-value", this._form.inviteLifetimeValue),
       inviteShareLocation: checked(
@@ -1040,7 +1561,20 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       localOnly.checked = false;
       this._form.inviteLocalOnly = false;
     }
-    root.getElementById("invite-finite-fields")?.toggleAttribute("hidden", !finite);
+    // Changing access leaves the end as it is unless it is set here.
+    const setsEnd = !editing || Boolean(f.inviteNewEnd);
+    root.getElementById("invite-finite-fields")?.toggleAttribute("hidden", !finite || !setsEnd);
+    root.getElementById("invite-indefinite-row")?.toggleAttribute("hidden", !setsEnd);
+    root.getElementById("invite-current-end")?.toggleAttribute("hidden", !editing);
+    const currentEnd = root.getElementById("invite-current-end-text");
+    if (currentEnd) {
+      const end = this._editExpiresAt || 0;
+      currentEnd.textContent = !end
+        ? "No end date."
+        : end * 1000 <= Date.now()
+          ? `Their access ended ${this._fmtTs(end)}. Set a new end to let them back in.`
+          : `Ends ${this._fmtTs(end)}.`;
+    }
     // The second sentence is only true of a limited member.
     root.getElementById("invite-voice-limited-hint")?.toggleAttribute("hidden", !scoped);
     const voiceBox = root.getElementById("invite-voice");
@@ -1239,6 +1773,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
           font-size: 0.88rem; color: var(--f-text);
         }
         .home-head-services { gap: 6px; }
+        .svc-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-right: 10px; }
         .meta-label {
           color: var(--f-muted); margin-right: 6px; font-size: 0.78rem;
           text-transform: uppercase; letter-spacing: 0.04em;
@@ -1508,6 +2043,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         .choice-body { display: grid; gap: 2px; }
         .choice-title { font-weight: 600; }
         .choice-text { color: var(--f-muted); font-size: 0.88rem; }
+        .choice-text.choice-reason { font-weight: 600; }
         .relay-own { padding: 4px 0 4px 2px; }
         #installer-panel.own-home > :not(#own-home-installer-code) { display: none; }
         .status-line { margin: 8px 0; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
@@ -1667,6 +2203,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         .badge.on { background: #e8f5e9; color: #1b5e20; }
         .badge.off { background: #fce4ec; color: #880e4f; }
         .badge.warn { background: #fff3e0; color: #e65100; }
+        .badge.fail { background: #ffebee; color: #b71c1c; }
         .badge.status-active { background: #e3f2fd; color: #0d47a1; }
         .badge.status-paused { background: #fff3e0; color: #e65100; }
         .badge.status-expired { background: #f3e5f5; color: #4a148c; }
@@ -1912,7 +2449,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         .status-card-meta {
           font-size: 0.82rem;
           opacity: 0.75;
-          word-break: break-all;
+          overflow-wrap: anywhere;
         }
         .status-card-note {
           font-size: 0.85rem;
@@ -1929,6 +2466,21 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         .status-card.tone-fail {
           border-color: color-mix(in srgb, #c62828 50%, var(--divider-color, #888));
         }
+        .status-card-sites {
+          margin: 0;
+          padding-left: 18px;
+          font-size: 0.85rem;
+          opacity: 0.85;
+          line-height: 1.5;
+        }
+        #finest-remote .checkbox-row input:disabled,
+        #finest-remote .checkbox-row input:disabled + label { cursor: not-allowed; }
+        #finest-remote .checkbox-row input:disabled + label { opacity: 0.5; }
+        .finest-remote-error { color: var(--error-color, #c62828); font-size: 0.88rem; }
+        .finest-remote-address { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
+        #finest-remote-port .finest-remote-port-row { max-width: 320px; margin-top: 4px; }
+        #finest-remote-modes-note { margin: 6px 0 0; }
+        .finest-remote-forward { font-weight: 600; }
         .input-with-action {
           display: flex;
           gap: 8px;
@@ -2931,7 +3483,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         <button type="button" data-main-tab="installer" id="main-tab-installer" hidden>Installer</button>
         <button type="button" data-main-tab="settings" id="main-tab-settings">Home</button>
         <button type="button" data-main-tab="people" id="main-tab-people">People</button>
-        <button type="button" data-main-tab="relay" id="main-tab-relay">Camera relay</button>
+        <button type="button" data-main-tab="relay" id="main-tab-relay">Remote</button>
         <button type="button" data-main-tab="voice" id="main-tab-voice">Voice</button>
         <button type="button" data-main-tab="related" id="main-tab-related">Devices &amp; names</button>
         <button type="button" data-main-tab="appliances" id="main-tab-appliances">Automations</button>
@@ -3193,6 +3745,39 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         </div>
       </div>
       <div id="relay-panel" class="main-panel" hidden>
+        <div class="form-section" id="finest-remote" hidden>
+          <h3 id="finest-remote-heading">Remote access</h3>
+          <p class="field-hint" id="finest-remote-intro-installation" hidden>
+            How the Finest app reaches this home away from home. Only the home's owner sees this.
+          </p>
+          <p class="field-hint" id="finest-remote-intro">
+            How the Finest app reaches this home away from home. With Finest Direct or Finest
+            Remote it uses this home's own Finest address, encrypted all the way into this Home
+            Assistant with its own certificate: nobody on the way can read it, Finest included.
+            Only the home's owner sees this.
+          </p>
+          <div class="checkbox-row" id="finest-remote-switch">
+            <input id="finest-remote-enabled" type="checkbox" />
+            <label for="finest-remote-enabled">Use Finest Remote</label>
+          </div>
+          <div id="finest-remote-modes" class="choice-list" role="radiogroup" aria-label="Remote access" hidden></div>
+          <p class="field-hint" id="finest-remote-modes-note" hidden></p>
+          <div id="finest-remote-status" class="status-card" hidden></div>
+          <div id="finest-remote-port" hidden>
+            <label for="finest-remote-port-input">Finest Direct port on this machine</label>
+            <div class="input-with-action finest-remote-port-row">
+              <input id="finest-remote-port-input" type="number" inputmode="numeric" min="1024" max="65535" />
+              <button type="button" id="finest-remote-port-save">Save port</button>
+            </div>
+            <p class="field-hint" id="finest-remote-port-hint"></p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="primary" id="finest-remote-ha-url-action" hidden></button>
+            <button type="button" id="finest-remote-refresh">Check again</button>
+            <span id="finest-remote-busy" hidden>Working…</span>
+            <span id="finest-remote-ha-url-message" class="finest-remote-error" role="alert" hidden></span>
+          </div>
+        </div>
         <div class="form-section" id="camera-relay">
           <h3>Camera relay</h3>
           <p class="field-hint">
@@ -3201,6 +3786,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
             (a TURN server) in between. <a class="learn-more" href="https://docs.finest.rs/camera-relay" target="_blank" rel="noopener noreferrer">Learn more</a>
           </p>
           <div id="camera-relay-ha-cloud" class="status-card tone-ok" hidden></div>
+          <div id="camera-relay-finest-remote" class="status-card tone-warn" hidden></div>
           <div id="camera-relay-options" class="choice-list" role="radiogroup" aria-label="Camera relay"></div>
           <div id="camera-relay-auto" class="relay-own" hidden>
             <div id="webrtc-access-gate" class="status-card" hidden></div>
@@ -3688,7 +4274,14 @@ const ENTITY_LABELS_BATCH_MAX = 50;
             </div>
             <div class="form-section guest-only" id="invite-period-section">
               <h3>For how long</h3>
-              <div class="checkbox-row">
+              <div id="invite-current-end" hidden>
+                <p class="field-hint" id="invite-current-end-text"></p>
+                <div class="checkbox-row">
+                  <input id="invite-new-end" type="checkbox" />
+                  <label for="invite-new-end">Set a new end, counted from now</label>
+                </div>
+              </div>
+              <div class="checkbox-row" id="invite-indefinite-row">
                 <input id="invite-indefinite" type="checkbox" checked />
                 <label for="invite-indefinite">Until you end it</label>
               </div>
@@ -3883,14 +4476,14 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     root.getElementById("access-include-debug-android-certs")?.addEventListener(
       "change",
       () => {
-        this._accessAndroidCertsTouched = true;
+        if (this._accessSnapshot) this._accessAndroidCertsTouched = true;
         this._syncAccessAndroidCertsChrome();
       }
     );
     root.getElementById("access-android-sha256-certs")?.addEventListener(
       "input",
       () => {
-        this._accessAndroidCertsTouched = true;
+        if (this._accessSnapshot) this._accessAndroidCertsTouched = true;
         this._syncAccessAndroidCertsChrome();
       }
     );
@@ -3958,7 +4551,16 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     root.getElementById("dashboard-template-sort-mode")?.addEventListener("change", (e) => {
       const next = String(e?.target?.value || "").trim().toLowerCase();
       if (next !== "room" && next !== "device") return;
-      this._dashboardTemplatePreviewSortMode = next;
+      if (next !== this._dashboardTemplatePreviewSortMode) {
+        this._pushDashboardTemplateUndo();
+        this._dashboardTemplatePreviewSortMode = next;
+        // Part of the layout people get, not only of this preview.
+        if (this._dashboardTemplateDraft) {
+          this._dashboardTemplateDraft.dashboardSortMode = next;
+          this._dashboardTemplateDirty = true;
+          this._syncDashboardTemplateChrome();
+        }
+      }
       this._renderDashboardTemplateView();
     });
     root.getElementById("save-dashboard-template")?.addEventListener("click", () => {
@@ -4001,6 +4603,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       "invite-areas",
       "invite-doors",
       "invite-indefinite",
+      "invite-new-end",
       "invite-lifetime-unit",
       "invite-lifetime-value",
       "invite-share-location",
@@ -4017,6 +4620,22 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     });
     root.getElementById("ha-changes-refresh")?.addEventListener("click", () => {
       void this._loadHaChanges();
+    });
+    root.getElementById("finest-remote-enabled")?.addEventListener("change", (ev) => {
+      void this._setFinestRemote(Boolean(ev.target?.checked));
+    });
+    root.getElementById("finest-remote-modes")?.addEventListener("change", (ev) => {
+      const mode = ev.target?.value;
+      if (mode) void this._setFinestRemoteMode(String(mode));
+    });
+    root.getElementById("finest-remote-refresh")?.addEventListener("click", () => {
+      void this._checkFinestRemoteAgain();
+    });
+    root.getElementById("finest-remote-port-save")?.addEventListener("click", () => {
+      void this._setFinestRemotePort();
+    });
+    root.getElementById("finest-remote-ha-url-action")?.addEventListener("click", () => {
+      void this._setFinestRemoteHaUrl();
     });
     for (const id of ["ha-notices", "installer-notices"]) {
       root.getElementById(id)?.addEventListener("click", (ev) => {
@@ -4146,12 +4765,13 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     ]) {
       const el = root.getElementById(id);
       if (el) {
-        el.addEventListener("input", () => {
-          this._settingsTouched = true;
-        });
-        el.addEventListener("change", () => {
-          this._settingsTouched = true;
-        });
+        // Before the first load the form is empty, and keeping an edit made
+        // on it would save every other field as empty too.
+        const touched = () => {
+          if (this._dashboard?.integration) this._settingsTouched = true;
+        };
+        el.addEventListener("input", touched);
+        el.addEventListener("change", touched);
       }
     }
 
@@ -4311,7 +4931,9 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       this._syncInviteFormUi();
     }
     const saveBtn = root.getElementById("save-settings");
-    if (saveBtn) saveBtn.disabled = this._settingsSaving || this._busy;
+    if (saveBtn) {
+      saveBtn.disabled = this._settingsSaving || this._busy || !this._dashboard?.integration;
+    }
   }
 
   _renderActiveMainTab() {
@@ -4354,6 +4976,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         this._syncDashboardTemplateChrome();
         if (!this._dashboardTemplateDraft && !this._dashboardTemplateLoading) {
           void this._loadDashboardTemplate(false);
+        } else if (!this._dashboardTemplateSources && !this._dashboardTemplateLoading) {
+          void this._loadDashboardTemplateSources();
         }
         this._renderDashboardTemplateView();
         break;
@@ -4445,8 +5069,9 @@ const ENTITY_LABELS_BATCH_MAX = 50;
 
   async _loadConfigBackups(force = false) {
     if (!this._hass || this._configBackupsLoading) return;
-    if (!force && this._configBackups.length > 0 && this._configBackupSettings) return;
+    if (!force && this._configBackups.length > 0 && this._configBackupSettingsLoaded) return;
     this._configBackupsLoading = true;
+    const savesBefore = this._configBackupSaves || 0;
     const root = this._root();
     const loading = root?.getElementById("config-backups-loading");
     if (loading) loading.hidden = false;
@@ -4454,7 +5079,9 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       const res = await this._call("finest_app/list_config_backups");
       this._configBackups = Array.isArray(res?.backups) ? res.backups : [];
       this._configBackupScopes = Array.isArray(res?.scopes) ? res.scopes : [];
-      if (res?.settings && typeof res.settings === "object") {
+      // Read before a save that has finished since: the save's answer is newer.
+      const stale = savesBefore !== (this._configBackupSaves || 0);
+      if (!stale && res?.settings && typeof res.settings === "object") {
         this._configBackupSettings = {
           enabled: Boolean(res.settings.enabled),
           max_automated_backups: Number(res.settings.max_automated_backups) || 7,
@@ -4462,17 +5089,9 @@ const ENTITY_LABELS_BATCH_MAX = 50;
           schedule_minute: Number(res.settings.schedule_minute) || 0,
           cloud_upload_enabled: Boolean(res.settings.cloud_upload_enabled),
         };
+        this._configBackupSettingsLoaded = true;
       }
-      if (res?.cloud_policy && typeof res.cloud_policy === "object") {
-        this._configBackupCloudPolicy = {
-          stats_configured: Boolean(res.cloud_policy.stats_configured),
-          upload_allowed:
-            res.cloud_policy.upload_allowed == null
-              ? null
-              : Boolean(res.cloud_policy.upload_allowed),
-          ok: Boolean(res.cloud_policy.ok),
-        };
-      }
+      void this._loadConfigBackupCloudPolicy();
       if (this._mainTab === "backups") {
         this._syncConfigBackupSettingsForm();
         this._renderConfigBackups();
@@ -4484,6 +5103,23 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       this._configBackupsLoading = false;
       if (loading) loading.hidden = true;
       if (this._mainTab === "backups") this._renderConfigBackups();
+    }
+  }
+
+  async _loadConfigBackupCloudPolicy() {
+    try {
+      const policy = (await this._call("finest_app/get_config_backup_cloud_policy"))
+        ?.cloud_policy;
+      if (!policy || typeof policy !== "object") return;
+      this._configBackupCloudPolicy = {
+        stats_configured: Boolean(policy.stats_configured),
+        upload_allowed:
+          policy.upload_allowed == null ? null : Boolean(policy.upload_allowed),
+        ok: Boolean(policy.ok),
+      };
+      if (this._mainTab === "backups") this._syncConfigBackupSettingsForm();
+    } catch (_e) {
+      // Only the hint about the cloud copy needs it.
     }
   }
 
@@ -4511,7 +5147,12 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     }
     if (cloudUpload) cloudUpload.disabled = !policy.stats_configured;
     if (saving) saving.hidden = !this._configBackupSettingsSaving;
-    if (saveBtn) saveBtn.disabled = this._configBackupSettingsSaving;
+    // Until the home has answered, the form shows defaults. Saving those
+    // switched the cloud copy off.
+    const loaded = Boolean(this._configBackupSettingsLoaded);
+    for (const el of [enabled, maxCount, hour, minute]) if (el) el.disabled = !loaded;
+    if (cloudUpload && !loaded) cloudUpload.disabled = true;
+    if (saveBtn) saveBtn.disabled = this._configBackupSettingsSaving || !loaded;
     if (hint) {
       hint.textContent = "So the home can be restored even if this machine fails.";
     }
@@ -4526,7 +5167,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
   }
 
   async _saveConfigBackupSettings() {
-    if (!this._hass || this._configBackupSettingsSaving) return;
+    if (!this._hass || this._configBackupSettingsSaving || !this._configBackupSettingsLoaded) return;
     const root = this._root();
     const enabled = root?.getElementById("backup-settings-enabled");
     const cloudUpload = root?.getElementById("backup-settings-cloud-upload");
@@ -4549,6 +5190,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         "finest_app/save_config_backup_settings",
         payload,
       );
+      this._configBackupSaves = (this._configBackupSaves || 0) + 1;
       if (res?.settings && typeof res.settings === "object") {
         this._configBackupSettings = {
           enabled: Boolean(res.settings.enabled),
@@ -4743,6 +5385,9 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       );
       if (!row) return;
       this._sysAutoDraft = JSON.parse(JSON.stringify(row.instance || {}));
+      // What the editor started from: the integration saves the difference, so
+      // what the household changed in the app meanwhile stays.
+      this._sysAutoDraftBase = JSON.parse(JSON.stringify(row.instance || {}));
       this._sysAutoDraftSlug = slug;
     } else {
       this._sysAutoDraft = this._draftDefaults(definition);
@@ -4797,6 +5442,9 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       await this._call("finest_app/upsert_system_automation", {
         definition_id: this._sysAutoDraftDefinitionId,
         instance,
+        ...(this._sysAutoDraftSlug
+          ? { base: this._sysAutoDraftBase || {} }
+          : { create: true }),
       });
       this._sysAutoDraft = null;
       this._sysAutoDraftSlug = null;
@@ -5908,6 +6556,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
   _closeConfigBackupModal() {
     const modal = this._root()?.getElementById("config-backup-modal");
     if (modal) modal.hidden = true;
+    this._configBackupModal = { backupId: "", scope: "full" };
     this._configBackupDiff = null;
     this._configBackupDiffLoading = false;
     this._configBackupRestoreBusy = false;
@@ -5997,7 +6646,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
 
   async _openConfigBackupModal(backupId, scope) {
     if (!this._hass || !backupId) return;
-    this._configBackupModal = { backupId, scope: scope || "full" };
+    const shown = { backupId, scope: scope || "full" };
+    this._configBackupModal = shown;
     this._configBackupDiff = null;
     this._configBackupDiffLoading = true;
     const modal = this._root()?.getElementById("config-backup-modal");
@@ -6008,12 +6658,16 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         backup_id: backupId,
         scope: scope || "full",
       });
+      // Another backup was opened meanwhile: this is not its preview.
+      if (this._configBackupModal !== shown) return;
       this._configBackupDiff = diff || null;
     } catch (e) {
+      if (this._configBackupModal !== shown) return;
       this._error = String(e?.message || e);
       this._syncError();
       this._closeConfigBackupModal();
     } finally {
+      if (this._configBackupModal !== shown) return;
       this._configBackupDiffLoading = false;
       this._syncConfigBackupModal();
     }
@@ -6038,22 +6692,17 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     }
     this._configBackupRestoreBusy = true;
     this._syncConfigBackupModal();
+    // A device list waiting to be saved is from before the restore.
+    if (this._relatedSaveTimer != null) clearTimeout(this._relatedSaveTimer);
+    this._relatedSaveTimer = null;
     try {
       await this._call("finest_app/restore_config_backup", {
         backup_id: backupId,
         scope: scope || "full",
       });
-      this._error = "";
-      this._closeConfigBackupModal();
-      await this._loadConfigBackups(true);
-      await this._loadDashboard();
-      if (this._mainTab === "dashboard") {
-        await this._loadDashboardTemplate(true);
-      }
-      if (this._mainTab === "related") {
-        await this._loadRelatedVisibilityCatalog(true);
-        await this._loadTranslationCatalog(true);
-      }
+      // Every tab holds lists read before the restore, and the next tick in one
+      // of them wrote them back. Start over with what the home has now.
+      globalThis.location.reload();
     } catch (e) {
       this._error = String(e?.message || e);
       this._syncError();
@@ -6591,11 +7240,23 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       coHost.innerHTML = '<p class="empty">None</p>';
       return;
     }
+    // Ticks not saved yet stay through a redraw, like the rest of the form.
+    const ticked = (host) =>
+      new Map(
+        this._settingsTouched
+          ? [...host.querySelectorAll("input[data-username]")].map((el) => [
+              el.getAttribute("data-username"),
+              el.checked,
+            ])
+          : []
+      );
+    const ownerTicks = ticked(ownerHost);
+    const coTicks = ticked(coHost);
     // One owner: a radio while the home has none, locked once it has one.
     const owned = !this._homeHasNoOwner();
     const ownerRows = candidates
       .map((row) => {
-        const checked = row.isOwner ? "checked" : "";
+        const checked = (ownerTicks.get(row.username) ?? row.isOwner) ? "checked" : "";
         return `
           <label class="checkbox-row role-checkbox-row">
             <input type="radio" name="settings-owner" data-username="${this._esc(row.username)}" ${checked} ${owned ? "disabled" : ""} aria-label="${this._esc(row.label)}" />
@@ -6605,7 +7266,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       .join("");
     const coRows = candidates
       .map((row) => {
-        const checked = row.isCoOwner ? "checked" : "";
+        const checked = (coTicks.get(row.username) ?? row.isCoOwner) ? "checked" : "";
         return `
           <label class="checkbox-row role-checkbox-row">
             <input type="checkbox" data-username="${this._esc(row.username)}" ${checked} aria-label="${this._esc(row.label)}" />
@@ -6756,6 +7417,29 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       this._dashboardTemplateLoading = false;
       this._syncDashboardTemplateChrome();
       this._syncError();
+      if (this._mainTab === "dashboard") this._renderDashboardTemplateView();
+    }
+  }
+
+  // A save under Devices drops only what the cards are drawn from. Unsaved
+  // changes to the layout itself stay.
+  async _loadDashboardTemplateSources() {
+    if (!this._hass || this._dashboardTemplateLoading) return;
+    this._dashboardTemplateLoading = true;
+    this._syncDashboardTemplateChrome();
+    try {
+      this._dashboardTemplateSources =
+        (await this._call("finest_app/list_dashboard_template_sources", {
+          username: this._username(),
+        })) || {};
+    } catch (e) {
+      // Not null: that would ask again on every redraw.
+      this._dashboardTemplateSources = {};
+      this._error = String(e?.message || e);
+      this._syncError();
+    } finally {
+      this._dashboardTemplateLoading = false;
+      this._syncDashboardTemplateChrome();
       if (this._mainTab === "dashboard") this._renderDashboardTemplateView();
     }
   }
@@ -7782,6 +8466,18 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         }
         return;
       }
+      if (target.closest("[data-template-prefill='1']")) {
+        this._pushDashboardTemplateUndo();
+        this._prefillDashboardTemplateFromDevices();
+        if (this._templateCardCount() === 0) {
+          this._dashboardTemplateUndoStack.pop();
+          this._error = "No devices are shown in the app yet. Choose them under Devices first.";
+          this._syncError();
+        }
+        this._syncDashboardTemplateChrome();
+        this._renderDashboardTemplateView();
+        return;
+      }
       const sectionPick = target.closest("[data-template-section-selectable='1']");
       if (
         sectionPick &&
@@ -8288,7 +8984,14 @@ const ENTITY_LABELS_BATCH_MAX = 50;
           <div class="template-phone">
             <div class="template-phone-notch"></div>
             <div class="template-phone-screen">
-              ${phoneSections || '<div class="related-empty">No cards yet.</div>'}
+              ${
+                phoneSections ||
+                `<div class="related-empty">No cards yet.${
+                  this._templateCardCount() > 0
+                    ? ""
+                    : '<br /><button type="button" class="primary" data-template-prefill="1">Start from your devices</button>'
+                }</div>`
+              }
             </div>
           </div>
         </div>
@@ -8357,7 +9060,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
   }
 
   async _saveSettings() {
-    if (!this._hass || this._settingsSaving) return;
+    if (!this._hass || this._settingsSaving || !this._dashboard?.integration) return;
     const root = this._root();
     if (!root) return;
     const homeLabel = root.getElementById("settings-home-label");
@@ -8533,6 +9236,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
   async _loadStatsSettings(force = false) {
     if (!this._hass || this._statsSettingsLoading) return;
     if (!force && this._statsSettings) return;
+    if (!force && Date.now() < (this._statsSettingsRetryAt || 0)) return;
     this._statsSettingsLoading = true;
     this._syncStatsSettingsChrome();
     try {
@@ -8540,11 +9244,13 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         username: this._username(),
       });
       this._statsSettings = res || null;
+      this._statsSettingsRetryAt = 0;
       this._error = "";
       this._renderHomeHead();
       if (!this._statsSettingsTouched) this._syncStatsSettingsForm();
     } catch (e) {
       this._error = String(e?.message || e);
+      this._statsSettingsRetryAt = Date.now() + LOAD_RETRY_PAUSE_MS;
     } finally {
       this._statsSettingsLoading = false;
       this._syncStatsSettingsChrome();
@@ -8641,6 +9347,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     this._homeHeadLoading = false;
     this._renderHomeHead();
     if (this._onConnectionTabs()) this._renderCameraRelay();
+    // The Finest Remote card says whether the home is connected to Finest.
+    if (this._finestRemote) this._renderFinestRemote();
   }
 
   _personName(row) {
@@ -8684,10 +9392,17 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       const id = this._homeIdentity;
       if (id) {
         let account;
+        // The integration hears whether the home is linked only from the
+        // relay, when it refuses a push: "linked" is said only when its
+        // answer shows an account (no plan, over the limit), and a home
+        // nobody has pushed to yet is just connected.
+        const reason = id.relay?.reason || "";
         if (!id.registered) account = `<span class="meta-warn">Not connected to Finest yet</span>`;
-        else if (id.relay?.reason === "home_unlinked")
+        else if (reason === "home_unlinked")
           account = `<span class="meta-warn">No Finest account yet: the owner signs in from the app</span>`;
-        else account = `<span><span class="meta-label">Finest account</span>linked</span>`;
+        else if (reason === "no_entitlement" || reason === "home_over_limit")
+          account = `<span><span class="meta-label">Finest account</span>linked</span>`;
+        else account = `<span><span class="meta-label">Finest</span>connected</span>`;
         parts.push(account);
       }
       if (this._integrationVersion) {
@@ -8711,12 +9426,29 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         ];
         // Only what the home has: an installation runs its own camera relay,
         // so a greyed-out "Camera relay" here would say the opposite.
+        const chip = (text) => `<span class="svc svc-on">✓ ${esc(text)}</span>`;
         const chips = labels
           .filter(([id]) => on.has(id))
-          .map(([, text]) => `<span class="svc svc-on">✓ ${esc(text)}</span>`)
+          .map(([, text]) => chip(text))
           .join("");
-        const lead = this._isOwnHome() ? esc("Upcoming features") : esc("Included");
-        services.innerHTML = `<span class="meta-label">${lead}</span>${chips}`;
+        if (this._isOwnHome()) {
+          // On an own home Finest Connect (Finest Direct and Finest Remote) is
+          // here, not upcoming; the rest still is.
+          const upcoming = labels
+            .filter(([id]) => id !== "remote" && on.has(id))
+            .map(([, text]) => chip(text))
+            .join("");
+          services.innerHTML = [
+            on.has("remote")
+              ? `<span class="svc-group"><span class="meta-label">Included</span>${chip("Finest Connect")}</span>`
+              : "",
+            upcoming
+              ? `<span class="svc-group"><span class="meta-label">${esc("Upcoming features")}</span>${upcoming}</span>`
+              : "",
+          ].join("");
+        } else {
+          services.innerHTML = `<span class="meta-label">${esc("Included")}</span>${chips}`;
+        }
       }
     }
   }
@@ -8750,11 +9482,33 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     if (summary) {
       if (!st.known) {
         summary.innerHTML = `<span class="badge warn">Checking…</span>`;
+      } else if (done && this._accessFinestRemote?.remote_mode === "off") {
+        // The owner's choice (Remote tab, Remote access): nothing to set up.
+        summary.innerHTML = `<span class="badge off">Off by the owner's choice</span> <span>The owner chose Off for remote access: Finest does not provide remote access for this home. If the owner has their own (Home Assistant Link, their own domain, Tailscale), the app keeps using it. There is nothing to forward on the router for Finest; the add-on keeps serving the home network.${
+          this._accessFinestRemote.remote_mode_pending ? " Finest will be told as soon as it can be reached." : ""
+        }</span>`;
+      } else if (done && this._accessFinestRemote?.enabled) {
+        const fr = this._accessFinestRemote;
+        const away = /^[a-z0-9]{16,64}$/.test(st.core) ? `https://e-${st.core}.ui.nestfi.rs` : "";
+        summary.innerHTML = `<span class="badge ${fr.serving ? "on" : "warn"}">${
+          fr.serving ? "Working through Finest Remote" : "Finest Remote connecting"
+        }</span> <span>The owner switched Finest Remote on: away from home the app reaches this home through Finest${
+          away ? ` at <a href="${esc(away)}" target="_blank" rel="noopener noreferrer">${esc(away)}</a>` : ""
+        }, the same address. No port forward or public address is needed while it is on; the add-on keeps serving the home network.${
+          fr.direct_refused ? " The owner asked to be reached directly again, but this home has no public address, so it stays on." : ""
+        }</span>`;
       } else if (done) {
         const away = /^[a-z0-9]{16,64}$/.test(st.core) ? `https://e-${st.core}.ui.nestfi.rs` : "";
+        const pub = this._accessFinestRemote?.public_address;
         summary.innerHTML = `<span class="badge on">Working</span> <span>The app reaches this home from anywhere${
           away ? ` at <a href="${esc(away)}" target="_blank" rel="noopener noreferrer">${esc(away)}</a>` : ""
-        }. Addresses and certificates renew on their own.</span>`;
+        }. Addresses and certificates renew on their own.${
+          pub?.problem
+            ? this._accessFinestRemote?.remote_mode
+              ? " Finest sees no public address for this home, so a port forward may not reach it; the owner can choose Finest Remote under Remote access on the Remote tab."
+              : " Finest sees no public address for this home, so a port forward may not reach it; the owner can choose Finest Remote under Remote access on the Remote tab."
+            : ""
+        }</span>`;
       } else if (!st.supervised) {
         summary.innerHTML = `<span class="badge warn">Needs setting up by hand</span> <span>This Home Assistant cannot install add-ons, so the remote access proxy has to be set up by hand.</span>`;
       } else {
@@ -8819,7 +9573,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
   _bindCameraRelay(root) {
     root.getElementById("camera-relay-options")?.addEventListener("change", (e) => {
       const mode = e?.target?.value;
-      if (!mode) return;
+      // The Finest relay placeholder is disabled and never a choice.
+      if (!mode || mode === CAMERA_RELAY_SOON) return;
       this._cameraRelayDraft = { ...(this._cameraRelayDraft || {}), mode };
       this._cameraRelayTouched = true;
       this._renderCameraRelay();
@@ -8894,7 +9649,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
    * "own" (External relay) and "none". "link" and "none" are both wire mode
    * "off"; they differ in Home Assistant Link's relay being on. */
   _cameraRelayMode() {
-    if (this._cameraRelayDraft?.mode) return this._cameraRelayDraft.mode;
+    const draft = this._cameraRelayDraft?.mode;
+    if (draft && draft !== CAMERA_RELAY_SOON) return draft;
     const relay = this._cameraRelay || {};
     const mode = relay.mode || "off";
     if (mode === "auto" || mode === "addon") return "local";
@@ -8926,7 +9682,15 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     const accessReady = this._webrtcCanConfigure();
     // The same choices on every home; one that cannot work here says why.
     const localReady = installation ? accessReady : Boolean(relay.addon_supported);
+    const finestOffered = Boolean(relay.finest_available || relay.finest_service);
     const options = [
+      // A placeholder for Finest's own relay, first and always disabled: it
+      // has no wire mode, so it is never checked, never a draft and never
+      // saved (CAMERA_RELAY_SOON, ignored by the change handler). A home that
+      // has the service gets the real "finest" choice further down instead.
+      ...(finestOffered
+        ? []
+        : [{ id: CAMERA_RELAY_SOON, title: "Finest relay", text: "Coming soon.", disabled: true }]),
       {
         id: "link",
         title: "Home Assistant Link",
@@ -8943,7 +9707,11 @@ const ENTITY_LABELS_BATCH_MAX = 50;
             ? "The Coturn add-on on this machine. Set up remote access first; the relay takes its name from it."
             : "The Coturn add-on on this machine. Needs Home Assistant OS or a Supervised installation, which can run add-ons."
           : installation
-            ? "The Coturn add-on on this machine. Its settings are below."
+            ? relay.finest_remote_proxy
+              ? "The Coturn add-on on this machine. It needs this home's public address, so while Finest Remote is on it works at home only."
+              : relay.finest_remote_off
+                ? "The Coturn add-on on this machine. It uses this home's Finest address, so while remote access from Finest is off it works at home only."
+                : "The Coturn add-on on this machine. Its settings are below."
             : "The Coturn add-on on this machine. You enter your home's public address and forward three ports on the router.",
         disabled: !localReady && mode !== "local",
       },
@@ -8954,7 +9722,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       },
     ];
     // An upcoming service: offered only to a home that has it.
-    if (relay.finest_available || relay.finest_service) {
+    if (finestOffered) {
       options.push({
         id: "finest",
         title: "Finest relay",
@@ -8993,6 +9761,36 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       ha.textContent = other
         ? "Home Assistant Link's relay stays on as well: the app uses whichever gets through."
         : "";
+    }
+    // Finest Remote on an installation: no public address for the relay
+    // (camera_relay.async_public_view, finest_remote_proxy).
+    const remote = root.getElementById("camera-relay-finest-remote");
+    if (remote) {
+      const proxy = Boolean(relay.finest_remote_proxy);
+      // Off: Finest provides no remote access, so the relay's Finest name
+      // is not reachable away from home; the owner's own access is theirs.
+      const off = Boolean(relay.finest_remote_off) && !proxy;
+      remote.hidden = !proxy && !off;
+      if (off) {
+        this._fillStatusCard(remote, {
+          title: "Remote access from Finest is off",
+          badges: relay.relay_reachable_away === false ? [["Not reachable away from home", "warn"]] : [],
+          note: relay.relay_reachable_away === false
+            ? "Finest does not provide remote access for this home, so this home's own relay, which uses its Finest address, works at home only: away from home live camera video through it does not load. Home Assistant Link and an External relay work from anywhere."
+            : "Finest does not provide remote access for this home, so Self-hosted relay would work at home only. Home Assistant Link and an External relay work from anywhere.",
+          tone: relay.relay_reachable_away === false ? "warn" : "",
+        });
+      }
+      if (proxy) {
+        this._fillStatusCard(remote, {
+          title: "Finest Remote is on",
+          badges: relay.relay_reachable_away === false ? [["Not reachable away from home", "warn"]] : [],
+          note: relay.relay_reachable_away === false
+            ? "This home is reached through Finest Remote, so it has no public address for its relay: live camera video works at home, and away from home it does not load. Nothing to forward on the router. It works again on its own when the home is reached directly."
+            : "This home is reached through Finest Remote and has no public address, so Self-hosted relay would work at home only. Home Assistant Link and an External relay work from anywhere.",
+          tone: relay.relay_reachable_away === false ? "warn" : "",
+        });
+      }
     }
     const own = root.getElementById("camera-relay-own");
     if (own) own.hidden = mode !== "own";
@@ -9236,6 +10034,337 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       this._haChangesLoading = false;
       this._renderHaChanges();
     }
+  }
+
+  /** Finest Remote, own homes only and the owner only
+   *  (finest_app/get_remote_tunnel answers not_owner to anyone else). */
+  async _loadFinestRemote(check = false) {
+    if (!this._hass || this._finestRemoteLoading) return;
+    this._finestRemoteLoading = true;
+    try {
+      // check: Check again; an own home in Finest Direct or Finest Remote
+      // asks Finest now and knocks on its own Finest Direct port, and every
+      // home in Finest Direct has Finest check it from outside.
+      this._finestRemote = await this._call("finest_app/get_remote_tunnel", {
+        username: this._username(),
+        ...(check ? { check: true } : {}),
+      });
+      this._finestRemoteMessage = "";
+    } catch (e) {
+      const code = String(e?.code || "");
+      if (code === "not_owner" || code === "own_home_only" || code === "unknown_command") {
+        this._finestRemote = { hidden: true };
+      } else {
+        this._finestRemoteMessage = String(e?.message || e);
+      }
+    } finally {
+      this._finestRemoteLoading = false;
+      this._renderFinestRemote();
+    }
+  }
+
+  /** Check again: asks Finest for this home's services and connection
+   *  (finest_app/refresh_cloud_services, at most once a minute for the whole
+   *  home), then reads the card's status. */
+  async _checkFinestRemoteAgain() {
+    if (!this._hass || this._finestRemoteChecking) return;
+    this._finestRemoteChecking = true;
+    this._finestRemoteActionMessage = "";
+    this._renderFinestRemote();
+    try {
+      const quiet = (p) => p.catch(() => null);
+      const [identity, services] = await Promise.all([
+        quiet(this._call("finest_app/get_home_identity", { username: this._username() })),
+        quiet(this._call("finest_app/refresh_cloud_services")),
+      ]);
+      if (identity) this._homeIdentity = identity;
+      if (services) this._cloudServices = services;
+      this._renderHomeHead();
+    } finally {
+      this._finestRemoteChecking = false;
+    }
+    await this._loadFinestRemote(true);
+  }
+
+  async _setFinestRemote(enabled) {
+    if (this._finestRemoteSaving) return;
+    this._finestRemoteSaving = true;
+    this._finestRemoteMessage = "";
+    this._finestRemoteActionMessage = "";
+    this._renderFinestRemote();
+    let reread = false;
+    try {
+      this._finestRemote = await this._call("finest_app/set_remote_tunnel", {
+        username: this._username(),
+        enabled: Boolean(enabled),
+      });
+    } catch (e) {
+      // An installation with no public address stays on Finest Remote: the
+      // status says so itself (direct_refused), so read it again.
+      if (String(e?.code || "") === "no_public_address") reread = true;
+      else this._finestRemoteMessage = String(e?.message || e);
+    } finally {
+      this._finestRemoteSaving = false;
+      this._renderFinestRemote();
+    }
+    if (reread) await this._loadFinestRemote();
+    this._reloadCameraRelayAfterRemoteChange();
+  }
+
+  /** The camera relay below Remote access says what the remote mode means for
+   *  it (finest_remote_proxy, finest_remote_off): read it again after a change
+   *  so the two on the Remote tab agree. */
+  _reloadCameraRelayAfterRemoteChange() {
+    if (this._mainTab === "relay") void this._loadCameraRelay(true);
+  }
+
+  /** Off, Finest Direct or Finest Remote (finest_app/set_remote_tunnel mode, owner
+   *  only). Asks first when the change can cut people off; a refusal is said
+   *  in the card and the status is read again (a refused choice may now be
+   *  disabled, with its reason). */
+  async _setFinestRemoteMode(mode) {
+    const view = this._finestRemoteView;
+    if (this._finestRemoteSaving || !view?.modes || mode === view.mode) return;
+    const question = view.confirm?.[mode];
+    if (question && !confirm(question)) {
+      this._renderFinestRemote();
+      return;
+    }
+    this._finestRemoteSaving = true;
+    this._finestRemoteMessage = "";
+    this._finestRemoteActionMessage = "";
+    this._renderFinestRemote();
+    let refused = "";
+    this._finestRemoteRefusedUntil = "";
+    try {
+      this._finestRemote = await this._call("finest_app/set_remote_tunnel", {
+        username: this._username(),
+        mode,
+      });
+    } catch (e) {
+      // Changed a moment ago (another admin, or before the card knew):
+      // said by the choices with the time, not in the box.
+      if (String(e?.code || "") === "cooldown" && e?.retry_at) {
+        this._finestRemoteRefusedUntil = String(e.retry_at);
+      }
+      refused = String(e?.message || e);
+    } finally {
+      this._finestRemoteSaving = false;
+      this._renderFinestRemote();
+    }
+    if (refused) {
+      await this._loadFinestRemote();
+      // A wait the card can show by the choices is not said again in the box.
+      if (!this._finestRemoteView?.cooldown?.refused) this._finestRemoteMessage = refused;
+      this._renderFinestRemote();
+    }
+    this._reloadCameraRelayAfterRemoteChange();
+  }
+
+  /** An own home's Finest Direct port (finest_app/set_remote_tunnel
+   *  direct_port, owner only). A port in use or out of range is said in the
+   *  card; the port that is open stays open. */
+  async _setFinestRemotePort() {
+    const root = this._root();
+    const input = root?.getElementById("finest-remote-port-input");
+    const port = Number.parseInt(String(input?.value || ""), 10);
+    if (this._finestRemoteSaving || !Number.isInteger(port)) return;
+    this._finestRemoteSaving = true;
+    this._finestRemoteMessage = "";
+    this._finestRemoteActionMessage = "";
+    this._renderFinestRemote();
+    let refused = "";
+    try {
+      this._finestRemote = await this._call("finest_app/set_remote_tunnel", {
+        username: this._username(),
+        direct_port: port,
+      });
+      this._finestRemotePortDraft = null;
+    } catch (e) {
+      refused = String(e?.message || e);
+      this._finestRemotePortDraft = port;
+    } finally {
+      this._finestRemoteSaving = false;
+      this._renderFinestRemote();
+    }
+    if (refused) {
+      await this._loadFinestRemote();
+      this._finestRemoteMessage = refused;
+      this._renderFinestRemote();
+    }
+  }
+
+  /** Home Assistant's own remote address: the Finest address, or back to
+   *  the remembered one (finest_app/set_remote_tunnel_ha_url, owner only). */
+  async _setFinestRemoteHaUrl() {
+    const haUrl = this._finestRemoteView?.haUrl;
+    if (this._finestRemoteSaving || !haUrl?.action) return;
+    if (!confirm(haUrl.confirm)) return;
+    this._finestRemoteSaving = true;
+    this._finestRemoteActionMessage = "";
+    this._renderFinestRemote();
+    try {
+      this._finestRemote = await this._call("finest_app/set_remote_tunnel_ha_url", {
+        username: this._username(),
+        action: haUrl.action,
+      });
+    } catch (e) {
+      // Said next to the button; the status is read again below, so a
+      // refusal (not_serving) does not leave the card saying Connected.
+      this._finestRemoteActionMessage = String(e?.message || e);
+    } finally {
+      this._finestRemoteSaving = false;
+    }
+    await this._loadFinestRemote();
+  }
+
+  _renderFinestRemote() {
+    const root = this._root();
+    const section = root?.getElementById("finest-remote");
+    if (!section) return;
+    const view = finestRemoteView(
+      this._finestRemote,
+      (iso, kind) => finestRemoteWhen(iso, kind),
+      { registered: this._homeIdentity ? this._homeIdentity.registered === true : undefined },
+      { now: new Date(), refusedUntil: this._finestRemoteRefusedUntil || "" },
+    );
+    this._finestRemoteView = view;
+    section.hidden = Boolean(view.hidden);
+    if (section.hidden) {
+      this._scheduleFinestRemoteRefresh(false);
+      return;
+    }
+    const introOwn = root.getElementById("finest-remote-intro");
+    if (introOwn) introOwn.hidden = Boolean(view.installation);
+    const introInst = root.getElementById("finest-remote-intro-installation");
+    if (introInst) introInst.hidden = !view.installation;
+    const heading = root.getElementById("finest-remote-heading");
+    if (heading) heading.textContent = view.heading;
+    const esc = (s) => this._esc(s);
+    const box = root.getElementById("finest-remote-enabled");
+    if (box) {
+      box.checked = view.checked;
+      box.disabled = Boolean(this._finestRemoteSaving || view.switchDisabled);
+    }
+    // The switch, or the three choices (view.modes), never both.
+    const switchRow = root.getElementById("finest-remote-switch");
+    if (switchRow) switchRow.hidden = Boolean(view.modes);
+    const modes = root.getElementById("finest-remote-modes");
+    if (modes) {
+      modes.hidden = !view.modes;
+      modes.innerHTML = (view.modes || [])
+        .map((o) => `
+        <label class="choice ${o.checked ? "choice-on" : ""} ${o.disabled ? "choice-disabled" : ""}">
+          <input type="radio" name="finest-remote-mode" value="${esc(o.id)}" ${o.checked ? "checked" : ""} ${o.disabled || this._finestRemoteSaving ? "disabled" : ""} />
+          <span class="choice-body">
+            <span class="choice-title">${esc(o.title)}</span>
+            <span class="choice-text">${esc(o.text)}</span>${o.reason ? `
+            <span class="choice-text choice-reason">${esc(o.reason)}</span>` : ""}
+          </span>
+        </label>`)
+        .join("");
+    }
+    // Finest's wait between changes of mode, said by the choices: a plain
+    // line, or an error when a change was just refused for it.
+    const cooldown = view.modes ? view.cooldown : null;
+    const modesNote = root.getElementById("finest-remote-modes-note");
+    if (modesNote) {
+      modesNote.hidden = !cooldown;
+      modesNote.textContent = cooldown ? cooldown.line : "";
+      modesNote.classList.toggle("finest-remote-error", Boolean(cooldown?.refused));
+      if (cooldown?.refused) modesNote.setAttribute("role", "alert");
+      else modesNote.removeAttribute("role");
+    }
+    if (!cooldown) this._finestRemoteRefusedUntil = "";
+    const busy = root.getElementById("finest-remote-busy");
+    if (busy) {
+      busy.hidden = !(this._finestRemoteSaving || this._finestRemoteLoading || this._finestRemoteChecking);
+    }
+    const note = [view.card.note, this._finestRemoteMessage].filter(Boolean).join(" ");
+    const status = root.getElementById("finest-remote-status");
+    this._fillStatusCard(status, {
+      ...view.card,
+      note,
+      tone: this._finestRemoteMessage ? "fail" : view.card.tone,
+    });
+    if (status) {
+      // The address wraps after "e-<core>." if it must, never inside a
+      // label (not after "e-" either): two unbreakable parts.
+      const address = String(this._finestRemote?.address || "");
+      const parts = /^(https:\/\/e-[a-z0-9]+\.)(.+)$/.exec(address);
+      const withAddress = (text) => (parts
+        ? esc(text).split(esc(address)).join(
+          `<span class="finest-remote-address">${esc(parts[1])}</span><wbr><span class="finest-remote-address">${esc(parts[2])}</span>`)
+        : esc(text));
+      const meta = status.querySelector(".status-card-meta");
+      if (meta) meta.innerHTML = withAddress(view.card.meta);
+      const noteEl = status.querySelector(".status-card-note");
+      if (noteEl) noteEl.innerHTML = withAddress(note);
+      // Sites, the certificate and Home Assistant's own address are part of
+      // the status, inside the box.
+      const more = [];
+      if (view.sites.length) {
+        more.push(`<ul class="status-card-sites">${view.sites
+          .map((site) => `<li title="${this._esc(site.title)}">${this._esc(site.text)}</li>`)
+          .join("")}</ul>`);
+      }
+      if (view.forward) more.push(`<p class="status-card-note finest-remote-forward">${esc(view.forward)}</p>`);
+      if (view.certificate) more.push(`<p class="status-card-note">${esc(view.certificate)}</p>`);
+      if (view.haUrl?.line) more.push(`<p class="status-card-note">${esc(view.haUrl.line)}</p>`);
+      status.insertAdjacentHTML("beforeend", more.join(""));
+    }
+    const action = root.getElementById("finest-remote-ha-url-action");
+    if (action) {
+      action.hidden = !view.haUrl?.action;
+      action.textContent = view.haUrl?.button || "";
+      action.disabled = Boolean(this._finestRemoteSaving);
+    }
+    const actionMessage = root.getElementById("finest-remote-ha-url-message");
+    if (actionMessage) {
+      actionMessage.hidden = !this._finestRemoteActionMessage;
+      actionMessage.textContent = this._finestRemoteActionMessage || "";
+    }
+    // An own home's Finest Direct port, while Finest Direct is the choice.
+    const portBox = root.getElementById("finest-remote-port");
+    if (portBox) {
+      portBox.hidden = !view.port;
+      const input = root.getElementById("finest-remote-port-input");
+      if (view.port && input) {
+        input.min = String(view.port.min);
+        input.max = String(view.port.max);
+        // Not while the owner is typing in it.
+        if (root.activeElement !== input) {
+          input.value = String(this._finestRemotePortDraft ?? view.port.port);
+        }
+        input.disabled = Boolean(this._finestRemoteSaving);
+      }
+      const save = root.getElementById("finest-remote-port-save");
+      if (save) save.disabled = Boolean(this._finestRemoteSaving);
+      const hint = root.getElementById("finest-remote-port-hint");
+      if (hint) hint.textContent = view.port ? view.port.hint : "";
+    }
+    // While it is on its way (certificate, first connection), look again;
+    // while Finest waits between changes of mode, look again once it is
+    // over, so the choices come back by themselves.
+    const state = this._finestRemote?.state;
+    const coming = ["starting", "issuing_certificate", "connecting", "cooldown"].includes(state);
+    const waitMs = cooldown ? Math.max(1000, Date.parse(cooldown.until) - Date.now() + 1000) : 0;
+    this._scheduleFinestRemoteRefresh(
+      coming || Boolean(cooldown),
+      coming && waitMs ? Math.min(10000, waitMs) : waitMs || 10000,
+    );
+  }
+
+  _scheduleFinestRemoteRefresh(on, ms = 10000) {
+    if (this._finestRemoteTimer) {
+      clearTimeout(this._finestRemoteTimer);
+      this._finestRemoteTimer = null;
+    }
+    if (!on || this._mainTab !== "relay") return;
+    this._finestRemoteTimer = setTimeout(() => {
+      this._finestRemoteTimer = null;
+      if (this._mainTab === "relay") void this._loadFinestRemote();
+    }, ms);
   }
 
   async _dismissHaNotice(noticeId) {
@@ -9620,6 +10749,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       const res = await this._call("finest_app/get_nestfi_access");
       this._accessSnapshot = res?.nestfi || null;
       this._accessAddons = res?.addons || null;
+      // Finest Remote on this installation, read only (the switch is the owner's).
+      this._accessFinestRemote = res?.finest_remote || null;
       this._accessFormDefaults = res?.form_defaults || {};
       this._accessCanStart =
         typeof res?.can_start_traefik === "boolean"
@@ -9717,7 +10848,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     const msg = root.getElementById("access-message");
     if (msg) {
       if (this._accessMessage) {
-        const isFail = /failed|error|incomplete/i.test(this._accessMessage);
+        const isFail = Boolean(this._accessFailed);
         this._fillStatusCard(msg, {
           title: "Remote access",
           badges: [[isFail ? "Failed" : "OK", isFail ? "off" : "on"]],
@@ -9874,7 +11005,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
   }
 
   async _saveAccessAndroidCerts() {
-    if (!this._hass || this._accessAndroidCertsSaving) return;
+    if (!this._hass || this._accessAndroidCertsSaving || !this._accessSnapshot) return;
     const root = this._root();
     const box = root?.getElementById("access-include-debug-android-certs");
     const area = root?.getElementById("access-android-sha256-certs");
@@ -9908,9 +11039,11 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     if (!this._hass || this._accessEnsuring) return;
     this._accessEnsuring = true;
     this._accessMessage = "";
+    this._accessFailed = false;
     this._syncNestfiAccessChrome();
     try {
       const res = await this._call("finest_app/ensure_nestfi_addons");
+      this._accessFailed = !res?.ok;
       this._accessMessage = res?.ok
         ? "Remote access add-on installed."
         : `Install incomplete: ${res?.error || "unknown problem"}`;
@@ -9928,6 +11061,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     if (!this._hass || this._accessRefetching) return;
     this._accessRefetching = true;
     this._accessMessage = "";
+    this._accessFailed = false;
     this._syncNestfiAccessChrome();
     try {
       const res = await this._call("finest_app/refetch_nestfi_access", {
@@ -9939,6 +11073,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       if (res?.error === "core_changed") {
         const current = res?.current_core || "";
         const incoming = res?.incoming_core || res?.fetched?.core || "";
+        this._accessFailed = true;
         this._accessMessage =
           res?.message ||
           "Finest sent a different remote access address for this home. Nothing was changed.";
@@ -9955,6 +11090,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
         return;
       }
       if (!res?.ok && !res?.fetched?.core) {
+        this._accessFailed = true;
         this._accessMessage = `Could not get this installation's address from Finest: ${res?.message || "unknown error"}.`;
         this._error = "";
         return;
@@ -9988,6 +11124,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
           : res?.fetched?.wan_ip
             ? ` Remote access points to ${res.fetched.wan_ip}.`
             : "";
+      this._accessFailed = !res?.ok;
       this._accessMessage = res?.ok
         ? `Address received from Finest and applied.${wanNote}`
         : "Finest sent the address, but not everything could be applied. Open Details below to see which add-on is not ready.";
@@ -10008,6 +11145,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
   async _startNestfiAddon(which) {
     if (!this._hass || this._accessStarting) return;
     if (which === "traefik" && !this._accessCanStartTraefik()) {
+      this._accessFailed = true;
       this._accessMessage =
         "Get the remote access settings from Finest first.";
       this._syncNestfiAccessChrome();
@@ -10015,9 +11153,11 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     }
     this._accessStarting = which;
     this._accessMessage = "";
+    this._accessFailed = false;
     this._syncNestfiAccessChrome();
     try {
       const res = await this._call("finest_app/start_nestfi_addon", { addon: which });
+      this._accessFailed = Boolean(res?.state) && res.state !== "started";
       this._accessMessage = `${which === "traefik" ? "Remote access add-on" : which}: ${
         res?.state === "started" || !res?.state ? "running" : res.state
       }${res?.boot === "auto" ? ", starts on its own" : ""}.`;
@@ -10450,6 +11590,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     // HACS updates a home the owner set up; Finest updates are for installations.
     if (this._statsSettings && this._isOwnHome()) return;
     if (!force && this._integrationReleases) return;
+    if (!force && Date.now() < (this._integrationUpdatesRetryAt || 0)) return;
     this._integrationUpdatesLoading = true;
     this._syncIntegrationUpdatesChrome();
     try {
@@ -10463,6 +11604,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       ]);
       this._integrationReleases = releasesRes || null;
       this._integrationRollback = rollbackRes || null;
+      this._integrationUpdatesRetryAt = 0;
       if (releasesRes) {
         this._integrationRestartRequired = Boolean(
           releasesRes.restart_required
@@ -10472,6 +11614,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     } catch (e) {
       this._integrationUpdatesStatus = String(e?.message || e);
       this._integrationUpdatesFailed = true;
+      this._integrationUpdatesRetryAt = Date.now() + LOAD_RETRY_PAUSE_MS;
     } finally {
       this._integrationUpdatesLoading = false;
       this._syncIntegrationUpdatesChrome();
@@ -10871,6 +12014,9 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       this._integrationUpdatesBusy = false;
       this._syncIntegrationUpdatesChrome();
     }
+    // Home Assistant answers again: what failed during the outage may load now.
+    this._statsSettingsRetryAt = 0;
+    this._integrationUpdatesRetryAt = 0;
     if (!this._hasShellDom()) return;
     void this._loadHomeHead();
     if (this._integrationReleases) void this._loadIntegrationUpdates(true);
@@ -13416,6 +14562,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       if (action === "resume") this._resumeAccess(personId);
       if (action === "revoke") this._revokeAccess(personId);
       if (action === "restore") this._restoreAccess(personId);
+      if (action === "extend") void this._openInviteModal("edit", personId, { extend: true });
       if (action === "clear-qr") this._clearInviteQr(personId);
       if (action === "delete-user") this._openDeleteSlotModal(personId);
     });
@@ -13575,63 +14722,6 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     );
   }
 
-  _buildUpsertPayloadFromSlot(slot) {
-    if (!slot || typeof slot !== "object") return null;
-    const personId = String(slot.person_entity_id || "").trim();
-    if (!personId.startsWith("person.")) return null;
-    const kind =
-      String(slot.user_type || slot.invite_kind || "guest").toLowerCase() ===
-      "resident"
-        ? "resident"
-        : "guest";
-    const peopleShown = Array.isArray(slot.people_shown_on_map)
-      ? slot.people_shown_on_map.map(String)
-      : [];
-    const indefinite = slot.is_indefinite_lifetime !== false;
-    let lifetimeUnit = slot.lifetime_unit || "days";
-    let lifetimeValue = Math.max(1, parseInt(slot.lifetime_value || "1", 10) || 1);
-    if (!indefinite) {
-      const exp = Number(slot.expires_at);
-      const now = Date.now() / 1000;
-      if (Number.isFinite(exp) && exp > now) {
-        lifetimeUnit = "minutes";
-        lifetimeValue = Math.max(1, Math.ceil((exp - now) / 60));
-      }
-    }
-    const payload = {
-      person_entity_id: personId,
-      display_name: String(slot.display_name || "").trim(),
-      invite_kind: kind,
-      local_access_only: slot.local_access_only === true,
-      permissions_mode:
-        (slot.permissions_mode || "all") === "scoped" ? "scoped" : "all",
-      allowed_domains: Array.isArray(slot.allowed_domains)
-        ? slot.allowed_domains.map(String)
-        : [],
-      allowed_entity_ids: Array.isArray(slot.allowed_entity_ids)
-        ? slot.allowed_entity_ids.map(String)
-        : [],
-      is_indefinite_lifetime: indefinite,
-    };
-    payload.allowed_area_ids = Array.isArray(slot.allowed_area_ids)
-      ? slot.allowed_area_ids.map(String)
-      : [];
-    if (!indefinite) {
-      payload.lifetime_unit = lifetimeUnit;
-      payload.lifetime_value = lifetimeValue;
-    }
-    if (kind === "guest") {
-      payload.people_shown_on_map = peopleShown;
-      payload.view_others_location_history =
-        slot.view_others_location_history === true;
-      if (peopleShown.length > 0) {
-        payload.show_resident_list = true;
-        payload.show_guest_list = true;
-      }
-    }
-    return payload;
-  }
-
   async _removePersonDevice(personId, deviceId) {
     const did = String(deviceId || "").trim();
     if (!did) return;
@@ -13679,12 +14769,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       }
       const username = this._username();
       if (slot) {
-        const upsertPayload = this._buildUpsertPayloadFromSlot(slot);
-        if (!upsertPayload) throw new Error("This person's invite details are incomplete. Edit their access and try again.");
-        await this._call("finest_app/upsert_person_access", {
-          username,
-          ...upsertPayload,
-        });
+        // Only the code. Saving the access in this tab's copy first gave back
+        // whatever had been taken away since the tab was opened.
         const res = await this._call("finest_app/generate_invite_qr", {
           username,
           person_entity_id: personId,
@@ -13727,7 +14813,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     }
   }
 
-  async _openInviteModal(mode, personId = "") {
+  async _openInviteModal(mode, personId = "", { extend = false } = {}) {
     if (mode !== "edit" && this._homeHasNoOwner()) {
       this._error = OWNER_REQUIRED_TEXT;
       this._syncError();
@@ -13738,17 +14824,23 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     this._inviteResult = null;
     this._error = "";
     if (mode === "edit") {
-      if (!this._slots.length) await this._loadSlots();
-      const slot =
-        this._slotByPersonId(this._editPersonId) ||
-        (this._dashboard?.invitations || []).find(
-          (r) => r.person_entity_id === this._editPersonId
-        );
-      if (slot) {
-        this._applySlotToInviteForm(slot);
-        this._form.inviteMode = "existing";
-        this._form.inviteSlot = this._editPersonId;
+      // Read now: an older copy would be saved over what changed since.
+      await this._loadSlots();
+      const slot = this._slotByPersonId(this._editPersonId);
+      if (!slot) {
+        this._error =
+          this._error || "Could not read this person's access. Select Refresh and try again.";
+        this._inviteModalMode = null;
+        this._editPersonId = "";
+        this._syncError();
+        return;
       }
+      this._editAccessRevision = String(slot.access_revision || "");
+      this._editExpiresAt = Number(slot.expires_at) || 0;
+      this._form.inviteNewEnd = Boolean(extend);
+      this._applySlotToInviteForm(slot);
+      this._form.inviteMode = "existing";
+      this._form.inviteSlot = this._editPersonId;
     } else {
       this._form = {
         ...this._form,
@@ -13814,6 +14906,14 @@ const ENTITY_LABELS_BATCH_MAX = 50;
       const access = this._buildInviteAccessPayload();
       // User type is immutable after invite creation (server: user_type_locked).
       delete access.invite_kind;
+      const extend = this._form.inviteKind === "guest" && Boolean(this._form.inviteNewEnd);
+      if (!extend) {
+        delete access.is_indefinite_lifetime;
+        delete access.lifetime_unit;
+        delete access.lifetime_value;
+      }
+      access.extend_access = extend;
+      if (this._editAccessRevision) access.access_revision = this._editAccessRevision;
       const upsertPayload = {
         username: this._username(),
         person_entity_id: personId,
@@ -14056,7 +15156,8 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     const primary = [];
     const more = [];
     if (st === "active" || st === "paused") primary.push(["regen-qr", "Add a phone", pid, "primary"]);
-    if (st === "expired" || st === "revoked") primary.push(["restore", "Give access back", pid, "primary"]);
+    if (st === "expired") primary.push(["extend", "Give access back", pid, "primary"]);
+    if (st === "revoked") primary.push(["restore", "Give access back", pid, "primary"]);
     if (st !== "revoked") primary.push(["edit", "Change access", pid]);
     if (st === "active") more.push(["pause", "Pause access", pid]);
     if (st === "paused") primary.push(["resume", "Resume access", pid]);
@@ -14099,6 +15200,7 @@ const ENTITY_LABELS_BATCH_MAX = 50;
     set("invite-domains", f.inviteDomains);
     set("invite-entities", f.inviteEntities);
     setCheck("invite-indefinite", f.inviteIndefinite);
+    setCheck("invite-new-end", f.inviteNewEnd);
     set("invite-lifetime-unit", f.inviteLifetimeUnit || "days");
     set("invite-lifetime-value", f.inviteLifetimeValue || "7");
     setCheck("invite-share-location", f.inviteShareLocation);

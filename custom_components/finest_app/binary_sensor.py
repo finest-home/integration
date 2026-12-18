@@ -90,13 +90,16 @@ async def async_setup_entry(
             hass, ac.SIGNAL_APPLIANCE_INSTANCES_UPDATED, _sync
         )
     )
+    # A reload removes the entities; a list that still held them made none.
+    entry.async_on_unload(lambda: hass.data[DOMAIN].pop(_PLATFORM_ENTITIES_KEY, None))
 
     await _async_setup_doorbells(hass, entry, async_add_entities)
-    await _async_setup_occupancy(hass, async_add_entities)
+    await _async_setup_occupancy(hass, entry, async_add_entities)
 
 
 async def _async_setup_occupancy(
     hass: HomeAssistant,
+    entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """The one household occupancy sensor, on alarm-engine homes.
@@ -115,6 +118,9 @@ async def _async_setup_occupancy(
         return
     entity = HouseholdOccupancySensor()
     store["household_occupancy_sensor"] = entity
+    entry.async_on_unload(
+        lambda: hass.data[DOMAIN].pop("household_occupancy_sensor", None)
+    )
     async_add_entities([entity])
 
 
@@ -154,6 +160,7 @@ async def _async_setup_doorbells(
             hass, doorbell.SIGNAL_DOORBELL_INSTANCES_UPDATED, _sync
         )
     )
+    entry.async_on_unload(lambda: hass.data[DOMAIN].pop(_DOORBELL_ENTITIES_KEY, None))
 
 
 def _read_power(state: Any) -> float | None:

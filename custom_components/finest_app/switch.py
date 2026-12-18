@@ -76,6 +76,8 @@ async def async_setup_entry(
             hass, doorbell.SIGNAL_DOORBELL_INSTANCES_UPDATED, _sync
         )
     )
+    # A reload removes the entities; a list that still held them made none.
+    entry.async_on_unload(lambda: hass.data[DOMAIN].pop(_ENTITIES_KEY, None))
 
 
 class DoorbellPreArmSwitch(SwitchEntity):

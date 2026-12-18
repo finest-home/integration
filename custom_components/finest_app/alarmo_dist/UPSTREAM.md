@@ -51,9 +51,19 @@ And a fifth, on the trigger services: the panels no longer advertise
 `AlarmControlPanelEntityFeature.TRIGGER`, so Home Assistant refuses
 `alarm_control_panel.alarm_trigger` (it set the alarm off with no code, from
 any state, for anyone allowed to control the panel; Alarmo's own sensor path
-calls `async_trigger` directly), and `alarmo.skip_delay` during an entry delay
-(which triggers at once) is refused for a signed-in user who is not a Home
-Assistant administrator. The handler is `async` for that check.
+calls `async_trigger` directly), and `alarmo.skip_delay` is refused for a
+signed-in user who is not a Home Assistant administrator: during an entry delay
+it triggers at once, and during an exit delay it arms at once, which with a door
+open fails and leaves the alarm disarmed. The handler is `async` for that check.
+
+A sixth, in the area panel's `async_added_to_hass`: upstream came up disarmed
+when Home Assistant had no saved state for the panel, which is every reload and
+every new area name (Alarmo drops the registry entry, and its state goes with
+it). It now falls back to the last state Finest saw for that area
+(`hass.data["finest_app_alarm_last_states"]`, written by
+`alarm_engine.async_keep_arm_state`). Both that path and upstream's own restore
+of "arming" also set `_revert_state` to disarmed first: without it an arm that
+failed at the end of the delay left the panel "arming" for good.
 
 Alarmo's license text is vendored next to this file as `LICENSE`, and every
 patched file starts with a "Modified by Finest" notice, as Apache-2.0 section 4
@@ -66,13 +76,13 @@ re-vendor cannot slip through.
 ## Re-vendoring procedure
 
 One command — `tool/vendor_alarmo.py <version>` downloads the tag, applies the
-five patches as executable transforms (each anchored and count-verified;
+six patches as executable transforms (each anchored and count-verified;
 it fails loudly rather than vendor an unpatched copy), and replaces `alarmo/`.
 Then:
 
 1. Update the version, commit and archive sha256 in this file, and the version and
    release-notes link on docs.finest.rs/panel/home#finests-alarmo-or-your-own,
-   which also lists the five patches: change that list too when a patch is added
+   which also lists the six patches: change that list too when a patch is added
    or dropped.
 2. Run `pytest tests -q` — `test_alarmo_vendor.py` re-checks the markers and
    the manifest.

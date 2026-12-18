@@ -103,14 +103,13 @@ async def async_load_cached(hass) -> None:
 
 
 async def _async_store(hass, services: frozenset[str]) -> None:
-    store = fcfg.get_store(hass, DOMAIN, fcfg.STORAGE_KEY_CONFIG)
-    raw = await store.async_load()
-    global_entry = fcfg.get_global_entry(raw if isinstance(raw, dict) else {})
-    global_entry[CONF_CLOUD_SERVICES] = {
+    block = {
         "services": sorted(services),
         "fetched_at": datetime.now(timezone.utc).isoformat(),
     }
-    await fcfg.save_global_only(hass, DOMAIN, global_entry)
+    await fcfg.edit_global(
+        hass, DOMAIN, lambda entry: entry.update({CONF_CLOUD_SERVICES: block})
+    )
 
 
 async def _async_fetch(hass) -> frozenset[str] | None:

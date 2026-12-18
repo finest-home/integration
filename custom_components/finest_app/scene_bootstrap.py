@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import os
 from collections.abc import Callable
@@ -80,6 +81,24 @@ def count_custom_scenes_for_creator(
         if custom_scene_config_id_for_creator(config_id, normalized):
             count += 1
     return count
+
+
+#: A scene's size, as SEC-42 and SEC-63 bound the other things a member writes.
+MAX_SCENE_ENTITIES = 300
+MAX_SCENE_BYTES = 128 * 1024
+
+
+def assert_scene_size(config: Any) -> None:
+    """Raise ValueError for a scene too large to keep in ``scenes.yaml``."""
+    entities = config.get(CONF_ENTITIES) if isinstance(config, dict) else None
+    if isinstance(entities, dict) and len(entities) > MAX_SCENE_ENTITIES:
+        raise ValueError(f"A scene can hold at most {MAX_SCENE_ENTITIES} devices.")
+    try:
+        size = len(json.dumps(config, default=str))
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("This scene cannot be saved.") from None
+    if size > MAX_SCENE_BYTES:
+        raise ValueError("This scene is too large to save.")
 
 
 async def assert_can_create_custom_scene(
@@ -410,11 +429,17 @@ async def upsert_scene_config(
     hass: HomeAssistant,
     scene_id: str,
     config: dict[str, Any],
+    *,
+    creator_slug: str = "",
 ) -> str:
-    """Create or update a scene in ``scenes.yaml`` and reload."""
+    """Create or update a scene in ``scenes.yaml`` and reload.
+
+    ``creator_slug`` names the member making a new custom scene, whose number
+    of scenes is limited."""
     config_key = str(scene_id or "").strip()
     if not config_key:
         raise ValueError("No scene was selected.")
+    assert_scene_size(config)
 
     payload = dict(config)
     payload[CONF_ID] = config_key
@@ -438,6 +463,18 @@ async def upsert_scene_config(
 
     async with _scene_mutation_lock:
         current = await _read_scene_configs(hass)
+        creator = _normalize_scene_creator_slug(creator_slug)
+        if (
+            creator
+            and _get_scene_config_value(current, config_key) is None
+            and count_custom_scenes_for_creator(current, creator)
+            >= MAX_CUSTOM_SCENES_PER_CREATOR
+        ):
+            # Counted again under the lock: saves sent together all passed the
+            # first count (INTF-14).
+            raise ValueError(
+                f"You can have at most {MAX_CUSTOM_SCENES_PER_CREATOR} custom scenes."
+            )
         _write_scene_config_value(current, config_key, payload)
         await _write_scene_configs(hass, current)
 

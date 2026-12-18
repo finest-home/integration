@@ -35,11 +35,11 @@ from . import member_access as fmember
 from . import scheduled_toggle_storage as sched
 from .owner_resident_storage import norm_username as _norm_username
 from .ws_auth import (
+    _session_own_names,
     _authorize_owner_or_error,
     _authorize_session_user_or_error,
     _load_config_store,
 )
-from .ws_common import _session_identity_candidates
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -124,8 +124,35 @@ async def _fire_guard(hass, task: dict):
     return True, Context(user_id=user.id)
 
 
+async def _tell_setter(hass, task: dict) -> None:
+    """A timer that did not run, to the phones of whoever set it."""
+    from . import _send_push_to_device_info  # noqa: PLC0415
+
+    setter = _norm_username(str(task.get("created_by") or ""))
+    tokens = hass.data.get(sched.DOMAIN, {}).get("push_tokens") or {}
+    if not setter or not isinstance(tokens, dict):
+        return
+    entity_id = str(task.get("target_entity_id") or "")
+    state = hass.states.get(entity_id)
+    name = str((state.attributes if state else {}).get("friendly_name") or entity_id)
+    for device in list(tokens.values()):
+        if not isinstance(device, dict) or device.get("logged_out"):
+            continue
+        if _norm_username(str(device.get("username") or "")) != setter:
+            continue
+        await _send_push_to_device_info(
+            hass,
+            device,
+            "Timer",
+            f"{name} was not switched: it wasn't available when the timer ran out.",
+            {"tag": f"finest_timer_{entity_id}"},
+        )
+
+
 def install_fire_guard(hass) -> None:
-    hass.data.setdefault(sched.DOMAIN, {})[sched.FIRE_GUARD_KEY] = _fire_guard
+    root = hass.data.setdefault(sched.DOMAIN, {})
+    root[sched.FIRE_GUARD_KEY] = _fire_guard
+    root[sched.GAVE_UP_KEY] = _tell_setter
 
 
 @websocket_api.websocket_command(
@@ -159,7 +186,7 @@ async def _may_change_task(hass, connection, msg, ws_user, username: str) -> boo
     created_by = _norm_username(str((task or {}).get("created_by") or ""))
     if not created_by:
         return True
-    mine = {_norm_username(c) for c in _session_identity_candidates(ws_user)}
+    mine = await _session_own_names(hass, ws_user)
     if created_by in mine:
         return True
     _, owner_code, _owner_err = await _authorize_owner_or_error(

@@ -77,6 +77,26 @@ DEVICE_DOMAINS = frozenset(
     }
 )
 
+#: What the app's wizard writes at the top of an automation, plus the keys Home
+#: Assistant adds or still accepts for the same things.
+CONFIG_KEYS = frozenset(
+    {
+        "id",
+        "alias",
+        "description",
+        "mode",
+        "max",
+        "max_exceeded",
+        "initial_state",
+        "trigger",
+        "triggers",
+        "condition",
+        "conditions",
+        "action",
+        "actions",
+    }
+)
+
 #: Keys of an action step that hold conditions or triggers, never actions.
 _NOT_ACTIONS = frozenset(
     {"condition", "conditions", "if", "while", "until", "wait_for_trigger", "trigger", "triggers"}
@@ -182,6 +202,15 @@ def non_admin_refusal(config: Any) -> str:
     """
     if not isinstance(config, dict):
         return "is not an automation"
+    if "use_blueprint" in config:
+        # A blueprint runs whatever it is given as an input, and its own steps,
+        # none of which are here to be checked (INTF-5).
+        return "uses a blueprint, which only a Home Assistant administrator can do"
+    unknown = sorted(str(key) for key in config if key not in CONFIG_KEYS)
+    if unknown:
+        return f"contains '{unknown[0]}', which the app does not write"
+    if config.get("actions") is None and config.get("action") is None:
+        return "does nothing"
     for key in ("actions", "action"):
         actions = config.get(key)
         if actions is None:
